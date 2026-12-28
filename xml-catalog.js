@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.4.1';
+    var VERSION   = '1.5.0';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -51,6 +51,72 @@
         var view = Lampa.Storage.field(VIEW_PARAM);
 
         return VIEWS[view] ? view : 'grid';
+    }
+
+    /* ---------- Фон ---------- */
+
+    var COLOR_PARAM = 'xml_catalog_color';
+
+    var COLORS = {
+        blue: 'Синий',
+        navy: 'Тёмно-синий',
+        teal: 'Бирюзовый',
+        green: 'Зелёный',
+        purple: 'Фиолетовый',
+        red: 'Бордовый',
+        brown: 'Коричневый',
+        gray: 'Серый',
+        black: 'Чёрный',
+        lampa: 'Как в Lampa'
+    };
+
+    // Верх и низ градиента. Цвета тёмные, чтобы белый текст хорошо читался
+    var GRADIENTS = {
+        blue: ['#1a4fa0', '#0a1f4d'],
+        navy: ['#14264d', '#070d1f'],
+        teal: ['#11646b', '#06282d'],
+        green: ['#1f6138', '#0a2414'],
+        purple: ['#51318c', '#1b0f3a'],
+        red: ['#7a1f33', '#2b0913'],
+        brown: ['#5f4026', '#22150b'],
+        gray: ['#474c55', '#1a1c20'],
+        black: ['#000000', '#000000']
+    };
+
+    var backdrop = $('<div class="xmlcat-backdrop"></div>');
+
+    function currentColor() {
+        var color = Lampa.Storage.field(COLOR_PARAM);
+
+        return COLORS[color] ? color : 'blue';
+    }
+
+    function paintBackdrop(color) {
+        var pair = GRADIENTS[color || currentColor()];
+
+        backdrop.toggleClass('xmlcat-backdrop--on', !!pair);
+
+        if (pair) {
+            // Сплошной цвет — запасной вариант, если градиент не поддерживается
+            backdrop.css('background-color', pair[1]);
+            backdrop.css('background-image', 'linear-gradient(to bottom, ' + pair[0] + ', ' + pair[1] + ')');
+        }
+    }
+
+    function initBackdrop() {
+        // Рядом с собственным фоном Lampa: плеер лежит выше них обоих, видео это не закрывает
+        $('#app .background').eq(0).after(backdrop);
+
+        // Цвет только на экранах плагина, остальная Lampa не меняется
+        Lampa.Listener.follow('activity', function (e) {
+            if (e.type === 'start') backdrop.toggleClass('xmlcat-backdrop--here', e.component === COMPONENT);
+        });
+
+        Lampa.Storage.listener.follow('change', function (e) {
+            if (e.name === COLOR_PARAM) paintBackdrop();
+        });
+
+        paintBackdrop();
     }
 
     /* ---------- Ссылки ---------- */
@@ -608,6 +674,7 @@
             onToggle = function () {
                 favorites.find('.xmlcat-tile__count').text(getFavorites().length || '');
                 grid.toggleClass('xmlcat__grid--lines', currentView() === 'list');
+                color.find('.xmlcat-tile__count').text(COLORS[currentColor()].toLowerCase());
 
                 drawRecent();
             };
@@ -631,6 +698,31 @@
             add.on('hover:enter', addSource);
 
             addCard(add);
+
+            var color = tile('Цвет фона');
+
+            color.on('hover:enter', function () {
+                Lampa.Select.show({
+                    title: 'Цвет фона',
+                    items: Object.keys(COLORS).map(function (key) {
+                        return { title: COLORS[key], color: key, selected: key === currentColor() };
+                    }),
+                    // Показываем цвет сразу, пока его только выбирают
+                    onFocus: function (choice) { paintBackdrop(choice.color); },
+                    onBack: function () {
+                        paintBackdrop();
+                        toContent();
+                    },
+                    onSelect: function (choice) {
+                        Lampa.Storage.set(COLOR_PARAM, choice.color);
+
+                        paintBackdrop();
+                        toContent();
+                    }
+                });
+            });
+
+            addCard(color);
 
             ready();
         }
@@ -1344,6 +1436,8 @@
     /* ---------- Стили ---------- */
 
     var CSS =
+        '.xmlcat-backdrop{position:fixed;top:0;left:0;right:0;bottom:0;display:none}' +
+        '.xmlcat-backdrop--on.xmlcat-backdrop--here{display:block}' +
         '.xmlcat__info{padding:1.2em 1.5em 1em;height:10.6em;overflow:hidden;box-sizing:border-box}' +
         '.xmlcat__info--short{height:6.4em}' +
         '.xmlcat__name{font-size:2em;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
@@ -1411,6 +1505,8 @@
     function init() {
         $('head').append($('<style></style>').text(CSS));
 
+        initBackdrop();
+
         var button = $('<li class="menu__item selector"><div class="menu__ico">' + ICON + '</div><div class="menu__text">' + NAME + '</div></li>');
 
         button.on('hover:enter', function () {
@@ -1439,6 +1535,12 @@
         component: COMPONENT,
         param: { name: VIEW_PARAM, type: 'select', values: VIEWS, 'default': 'grid' },
         field: { name: 'Вид списка', description: 'Как показывать фильмы и сериалы в каталоге' }
+    });
+
+    Lampa.SettingsApi.addParam({
+        component: COMPONENT,
+        param: { name: COLOR_PARAM, type: 'select', values: COLORS, 'default': 'blue' },
+        field: { name: 'Цвет фона', description: 'Только на экранах каталога' }
     });
 
     if (window.appready) init();
