@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.5.1';
+    var VERSION   = '1.6.0';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -607,6 +607,100 @@
         Lampa.Activity.push(params);
     }
 
+    /* ---------- Общий поиск Lampa ---------- */
+
+    // Карточка для общего поиска. Ссылку на видео в неё не кладём: Lampa хранит результаты
+    // сутки, а токен в ссылке устаревает. При выборе каталог открывается заново
+    function searchCard(item, url, searching) {
+        var d    = details(item);
+        var card = {
+            title: item.folder ? d.name.replace(/\s*\(\d+\)$/, '') : d.name,
+            img: item.image || './img/img_broken.svg',
+            release_date: d.year ? d.year + '-01-01' : '',
+            vote_average: d.rating,
+            xmlcat: { url: url, key: favoriteKey(item), folder: item.folder, searching: searching },
+            params: {}
+        };
+
+        // Только постер, год и рейтинг: меню и закладки Lampa рассчитаны на карточки TMDB
+        try { card.params.module = Lampa.Maker.module('Card').only('Card', 'Release', 'Ratting', 'Style', 'Callback'); }
+        catch (e) {}
+
+        return card;
+    }
+
+    // Ищет в одном каталоге. done(карточки, текст ошибки) вызывается один раз
+    function searchSource(source, query, done) {
+        var network = new Lampa.Reguest();
+
+        function finish(items, url, searching) {
+            done(items.filter(function (item) { return !item.search && !item.adult; }).map(function (item) {
+                return searchCard(item, url, searching);
+            }));
+        }
+
+        function fail(error) { done([], error); }
+
+        load(network, source.url, function (data) {
+            var form = data.items.filter(function (item) { return item.search && item.folder; })[0];
+
+            if (form) {
+                var url = withSearch(form.folder, query);
+
+                return load(network, url, function (found) { finish(found.items, url, true); }, fail);
+            }
+
+            // Своего поиска у каталога нет — ищем по названиям на его первой странице
+            finish(data.items.filter(function (item) { return item.title.toLowerCase().indexOf(query.toLowerCase()) >= 0; }), source.url, false);
+        }, fail);
+    }
+
+    function addGlobalSearch() {
+        if (!Lampa.Search || !Lampa.Search.addSource) return;
+
+        var turn = 0;
+
+        var global = {
+            title: NAME,
+            params: { save: true },
+            search: function (params, oncomplete) {
+                var query   = trim(decodeURIComponent(params.query));
+                var sources = getSources();
+                var lines   = [];
+                var left    = sources.length;
+                var mine    = ++turn;
+
+                global.params.nofound = left ? 'По запросу ничего не найдено' : 'Сначала добавьте ссылку на каталог в разделе «' + NAME + '»';
+
+                if (!left) return oncomplete([]);
+
+                sources.forEach(function (source, index) {
+                    searchSource(source, query, function (cards, error) {
+                        // Пока ждали ответа, пользователь ищет уже другое
+                        if (mine !== turn) return;
+
+                        if (error) global.params.nofound = source.title + ': ' + error;
+
+                        lines[index] = { title: source.title, results: cards };
+
+                        if (!--left) oncomplete(lines.filter(function (line) { return line.results.length; }));
+                    });
+                });
+            },
+            onSelect: function (params, close) {
+                var card   = params.element;
+                var target = card.xmlcat;
+
+                close();
+
+                if (target.folder) push({ url: target.folder, title: card.title });
+                else push({ url: target.url, title: target.searching ? card.title : params.data.title, searching: target.searching, find: target.key });
+            }
+        };
+
+        Lampa.Search.addSource(global);
+    }
+
     /* ---------- Экран ---------- */
 
     function Component(object) {
@@ -930,7 +1024,14 @@
 
             var count = Object.keys(images).length;
 
-            tiles = !object.favorites && (!count || (count === 1 && all.length > 1));
+            tiles = !object.favorites && (!count || (count === 1 && all.length > 1 && !object.searching));
+
+            // Пришли из общего поиска — сразу встаём на выбранный фильм
+            if (object.find && object.focused === undefined) {
+                all.forEach(function (item, index) {
+                    if (object.focused === undefined && favoriteKey(item) === object.find) object.focused = index;
+                });
+            }
 
             described = all.some(function (item) { return details(item).text || details(item).year; });
             heading   = data.title || object.title;
@@ -1522,6 +1623,7 @@
         $('head').append($('<style></style>').text(CSS));
 
         initBackdrop();
+        addGlobalSearch();
 
         // До 1.5.1 здесь копился ложный битрейт, который сообщал плеер
         try { window.localStorage.removeItem('xml_catalog_quality'); }
