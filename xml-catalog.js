@@ -11,18 +11,20 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.3.0';
+    var VERSION   = '1.4.0';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
     var FAVORITES = 'xml_catalog_favorites';
     var HISTORY   = 'xml_catalog_history';
+    var QUALITY   = 'xml_catalog_quality';
 
     var CHUNK      = 36;              // сколько карточек дорисовывать за раз
     var CACHE_SIZE = 6;               // сколько разобранных списков держать в памяти
     var CACHE_LIFE = 10 * 60 * 1000;
     var HISTORY_SIZE = 40;            // сколько начатых фильмов и сериалов помнить
     var HISTORY_SHOW = 7;             // сколько показывать на первом экране: один ряд постеров
+    var QUALITY_SIZE = 1000;          // для скольких видео помнить битрейт
     var WATCHED      = 90;            // с этого процента считаем просмотренным, как и сама Lampa
     var TIMEOUT    = 40000;           // большие списки весят несколько мегабайт
 
@@ -284,10 +286,128 @@
         return add;
     }
 
+    /* ---------- Битрейт ---------- */
+
+    /*
+     * В самом каталоге битрейта нет, он известен только видеопотоку. Обращение к потоку сервер
+     * считает отдельным просмотром, а их число ограничено, поэтому списки сами не опрашиваем:
+     * запоминаем то, что сообщил плеер, либо делаем один запрос по команде из меню.
+     */
+    var qualities;
+
+    function getQualities() {
+        if (!qualities) {
+            var saved = Lampa.Storage.get(QUALITY, '[]');
+
+            qualities = Array.isArray(saved) ? saved : [];
+        }
+
+        return qualities;
+    }
+
+    // Запись: [метка видео, ширина, высота, бит/с]
+    function findQuality(hash) {
+        return getQualities().filter(function (one) { return one[0] === hash; })[0];
+    }
+
+    function saveQuality(hash, width, height, bitrate) {
+        qualities = getQualities().filter(function (one) { return one[0] !== hash; });
+        qualities.unshift([hash, width, height, bitrate]);
+        qualities = qualities.slice(0, QUALITY_SIZE);
+
+        Lampa.Storage.set(QUALITY, qualities);
+    }
+
+    function qualityText(stream) {
+        var found = stream && findQuality(viewHash(stream));
+
+        if (!found) return '';
+
+        return [found[1] && found[2] ? found[1] + '×' + found[2] : '', bitrateText(found[3])].filter(Boolean).join(', ');
+    }
+
+    function bitrateText(bitrate) {
+        if (!bitrate) return '';
+
+        return bitrate >= 1e6 ? (bitrate / 1e6).toFixed(1) + ' Мбит/с' : Math.round(bitrate / 1000) + ' кбит/с';
+    }
+
+    // Лучший вариант из главного плейлиста HLS или null
+    function parseMaster(text, url) {
+        var best  = null;
+        var lines = String(text).split(/\r?\n/);
+
+        // Вместо фильма сервер может отдать заглушку «превышен лимит»: токена из запроса в ней нет
+        if (/[?&]token=/.test(url) && text.indexOf('token=') < 0) return null;
+
+        lines.forEach(function (line) {
+            if (line.indexOf('#EXT-X-STREAM-INF:') !== 0) return;
+
+            var average = line.match(/[:,]AVERAGE-BANDWIDTH=(\d+)/);
+            var peak    = line.match(/[:,]BANDWIDTH=(\d+)/);
+            var size    = line.match(/[:,]RESOLUTION=(\d+)x(\d+)/) || [];
+            var bitrate = parseInt((average || peak || [])[1], 10) || 0;
+
+            if (bitrate && (!best || bitrate > best.bitrate)) {
+                best = { width: parseInt(size[1], 10) || 0, height: parseInt(size[2], 10) || 0, bitrate: bitrate };
+            }
+        });
+
+        return best;
+    }
+
+    var watching = { hash: '', ticks: 0 };
+
+    // Системный плеер Tizen сам знает битрейт открытого видео
+    function readTizenPlayer() {
+        try {
+            var streams = window.webapis.avplay.getCurrentStreamInfo();
+
+            for (var i = 0; i < streams.length; i++) {
+                if (streams[i].type !== 'VIDEO') continue;
+
+                var extra = JSON.parse(streams[i].extra_info);
+
+                return { width: parseInt(extra.Width, 10) || 0, height: parseInt(extra.Height, 10) || 0, bitrate: parseInt(extra.Bit_rate, 10) || 0 };
+            }
+        }
+        catch (e) {}
+
+        return null;
+    }
+
+    function onPlayerTime(e) {
+        if (!watching.hash) return;
+
+        // Первые отсчёты пропускаем: плеер ещё может помнить прошлую серию.
+        // Заглушка сервера — бесконечный эфир, поэтому без нормальной длительности ничего не запоминаем
+        if (++watching.ticks < 5 || !(e.duration > 60 && e.duration < 86400)) return;
+
+        var hash  = watching.hash;
+        var known = findQuality(hash);
+
+        watching.hash = '';
+
+        if (!known || !known[3]) {
+            var now = readTizenPlayer();
+
+            if (!now || !(now.bitrate || now.width)) return;
+
+            saveQuality(hash, now.width, now.height, now.bitrate);
+
+            known = findQuality(hash);
+        }
+
+        // Строка под названием в самом плеере
+        try { Lampa.PlayerInfo.set('bitrate', bitrateText(known[3])); }
+        catch (err) {}
+    }
+
     /* ---------- Просмотр и история ---------- */
 
     // Что сейчас отдано плееру: метка просмотра -> функция, создающая запись истории
     var session = {};
+    var played  = {};    // все метки, отданные плееру, включая не попадающие в историю
 
     function getHistory() {
         var list = Lampa.Storage.get(HISTORY, '[]');
@@ -329,10 +449,13 @@
      */
     function startPlayback(item, list, options) {
         session = {};
+        played  = {};
 
         var videos = list.map(function (one, index) {
             var hash = viewHash(one.stream);
             var name = details(one).name;
+
+            played[hash] = true;
 
             if (!options.hidden) session[hash] = function () {
                 var next = list[index + 1];
@@ -371,7 +494,10 @@
 
     // Приходит и при запуске, и при каждом переключении серии внутри плеера
     function onPlayerStart(data) {
-        var record = data && data.timeline && session[data.timeline.hash];
+        var hash   = data && data.timeline ? data.timeline.hash : '';
+        var record = session[hash];
+
+        watching = { hash: played[hash] ? hash : '', ticks: 0 };
 
         if (record) remember(record());
     }
@@ -550,7 +676,7 @@
 
                 var percent = ended ? 0 : percentOf(record.stream);
 
-                setInfo(name, [episode || details(item).year, percent ? 'просмотрено ' + percent + '%' : ''].filter(Boolean).join('  •  '));
+                setInfo(name, [episode || details(item).year, percent ? 'просмотрено ' + percent + '%' : '', ended ? '' : qualityText(record.stream)].filter(Boolean).join('  •  '));
             }
 
             card.on('hover:focus', function () {
@@ -973,7 +1099,7 @@
             var img = side.find('img')[0];
 
             side.find('.xmlcat__name').text(d.name);
-            side.find('.xmlcat__meta').text(metaLine(d));
+            side.find('.xmlcat__meta').text(metaLine(d, item.stream));
             side.find('.xmlcat__people').text([d.director ? 'Режиссёр: ' + d.director : '', d.cast ? 'В ролях: ' + d.cast : ''].filter(Boolean).join('\n'));
             side.find('.xmlcat__full').text(d.text);
 
@@ -994,8 +1120,8 @@
             info.find('.xmlcat__text').text(text || '');
         }
 
-        function metaLine(d) {
-            return [d.year, d.rating ? 'КП ' + d.rating.toFixed(1) : '', d.duration, d.genre, d.country].filter(Boolean).join('  •  ');
+        function metaLine(d, stream) {
+            return [d.year, d.rating ? 'КП ' + d.rating.toFixed(1) : '', qualityText(stream), d.duration, d.genre, d.country].filter(Boolean).join('  •  ');
         }
 
         function showItem(item) {
@@ -1004,8 +1130,8 @@
             if (rows) return showSide(item);
 
             // У папок описания нет — оставляем название раздела
-            if (d.text || d.year) setInfo(d.name, metaLine(d), d.text);
-            else setInfo(heading);
+            if (d.text || d.year) setInfo(d.name, metaLine(d, item.stream), d.text);
+            else setInfo(heading, item.stream && qualityText(item.stream) ? d.name + '  •  ' + qualityText(item.stream) : '');
         }
 
         /* Действия */
@@ -1049,6 +1175,7 @@
             if (d.text || d.cast) menu.push({ title: 'Описание', about: true });
             if (d.year && Lampa.Search && Lampa.Search.open) menu.push({ title: 'Найти в Lampa', subtitle: 'Карточка фильма, трейлеры, похожее', find: true });
 
+            if (item.stream) menu.push({ title: 'Узнать битрейт', subtitle: qualityText(item.stream) || 'Сервер может засчитать это как просмотр', quality: true });
             if (item.stream && Lampa.Timeline.view(viewHash(item.stream)).percent) menu.push({ title: 'Сбросить отметку просмотра', reset: true });
 
             Lampa.Select.show({
@@ -1060,6 +1187,7 @@
 
                     if (action.open) open(item);
                     if (action.about) about(item);
+                    if (action.quality) askQuality(item);
                     if (action.favorite) {
                         var added = toggleFavorite(item);
 
@@ -1079,11 +1207,32 @@
             });
         }
 
+        function askQuality(item) {
+            var hash = viewHash(item.stream);
+
+            function done(found) {
+                if (destroyed) return;
+                if (!found) return Lampa.Noty.show('Сервер не сообщил битрейт. Возможно, превышен лимит одновременных просмотров');
+
+                saveQuality(hash, found.width, found.height, found.bitrate);
+
+                Lampa.Noty.show(details(item).name + ': ' + qualityText(item.stream));
+
+                showItem(item);
+            }
+
+            // Уже известный битрейт второй раз не спрашиваем
+            if ((findQuality(hash) || [])[3]) return Lampa.Noty.show(details(item).name + ': ' + qualityText(item.stream));
+
+            network.timeout(15000);
+            network.native(playable(item.stream), function (text) { done(parseMaster(text, item.stream)); }, function () { done(null); }, false, { dataType: 'text' });
+        }
+
         function about(item) {
             var d    = details(item);
             var body = $('<div class="xmlcat-about"></div>');
 
-            [metaLine(d), d.director ? 'Режиссёр: ' + d.director : '', d.cast ? 'В ролях: ' + d.cast : '', d.text].forEach(function (line) {
+            [metaLine(d, item.stream), d.director ? 'Режиссёр: ' + d.director : '', d.cast ? 'В ролях: ' + d.cast : '', d.text].forEach(function (line) {
                 if (line) body.append($('<p></p>').text(line));
             });
 
@@ -1248,6 +1397,7 @@
     Lampa.Component.add(COMPONENT, Component);
 
     Lampa.Player.listener.follow('start', onPlayerStart);
+    if (Lampa.PlayerVideo) Lampa.PlayerVideo.listener.follow('timeupdate', onPlayerTime);
 
     Lampa.SettingsApi.addComponent({ component: COMPONENT, name: NAME, icon: ICON });
 
