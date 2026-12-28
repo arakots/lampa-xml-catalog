@@ -1,0 +1,1073 @@
+/*
+ * XML Каталог — плагин для Lampa.
+ * Открывает XML-плейлисты формата ForkPlayer (<items><channel>...</channel></items>):
+ * папки, списки фильмов, сезоны и серии, поиск.
+ *
+ * Код намеренно на ES5: плагин не проходит сборку, а браузеры старых ТВ не знают ES6.
+ */
+(function () {
+    'use strict';
+
+    if (window.plugin_xml_catalog) return;
+    window.plugin_xml_catalog = true;
+
+    var VERSION   = '1.2.0';
+    var NAME      = 'XML Каталог';
+    var COMPONENT = 'xml_catalog';
+    var STORE     = 'xml_catalog_sources';
+    var FAVORITES = 'xml_catalog_favorites';
+
+    var CHUNK      = 36;              // сколько карточек дорисовывать за раз
+    var CACHE_SIZE = 6;               // сколько разобранных списков держать в памяти
+    var CACHE_LIFE = 10 * 60 * 1000;
+    var TIMEOUT    = 40000;           // большие списки весят несколько мегабайт
+
+    var ICON = '<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+        '<path d="M3 6.5A2.5 2.5 0 0 1 5.5 4H9l2.2 2.5h7.3A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-11Z" stroke="currentColor" stroke-width="2"/>' +
+        '<path d="M10 10.5v5l4.5-2.5-4.5-2.5Z" fill="currentColor"/></svg>';
+
+    var SORTS = [
+        { title: 'Как в источнике', sort: '' },
+        { title: 'Сначала новые', sort: 'year' },
+        { title: 'По рейтингу', sort: 'rating' },
+        { title: 'По названию', sort: 'title' }
+    ];
+
+    var VIEW_PARAM = 'xml_catalog_view';
+
+    var VIEWS = {
+        grid: 'Постеры',
+        big: 'Крупные постеры',
+        list: 'Список и описание'
+    };
+
+    function currentView() {
+        var view = Lampa.Storage.field(VIEW_PARAM);
+
+        return VIEWS[view] ? view : 'grid';
+    }
+
+    /* ---------- Ссылки ---------- */
+
+    function trim(str) {
+        return String(str === undefined || str === null ? '' : str).replace(/^\s+|\s+$/g, '');
+    }
+
+    // Абсолютный http(s)-адрес или пустая строка
+    function resolveUrl(url, base) {
+        url = trim(url);
+
+        if (!url) return '';
+
+        if (!/^[a-z][a-z0-9+.\-]*:/i.test(url)) {
+            var root = (base || '').match(/^(https?:)\/\/[^\/?#]+/i);
+
+            if (!root) return '';
+
+            if (url.indexOf('//') === 0) url = root[1] + url;
+            else if (url.charAt(0) === '/') url = root[0] + url;
+            else {
+                var path = base.replace(/[?#].*$/, '');
+
+                url = (path.length > root[0].length ? path.replace(/[^\/]*$/, '') : root[0] + '/') + url;
+            }
+        }
+
+        return /^https?:\/\//i.test(url) ? url : '';
+    }
+
+    // Со страницы https браузер не пускает на http, поэтому там переходим на https.
+    // Адреса в домашней сети не трогаем: сертификата у них обычно нет.
+    function playable(url) {
+        if (window.location.protocol !== 'https:') return url;
+        if (/^http:\/\/(\d{1,3}(\.\d{1,3}){3}|localhost)(:|\/|$)/i.test(url)) return url;
+
+        return url.replace(/^http:/i, 'https:');
+    }
+
+    function withSearch(url, query) {
+        return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'search=' + encodeURIComponent(query);
+    }
+
+    // Метка просмотра не должна зависеть от токена в параметрах ссылки
+    function viewHash(url) {
+        return Lampa.Utils.hash('xml_catalog' + url.replace(/^https?:/i, '').replace(/[?#].*$/, ''));
+    }
+
+    /* ---------- Разбор XML ---------- */
+
+    function childText(node, name) {
+        for (var i = 0; i < node.childNodes.length; i++) {
+            var child = node.childNodes[i];
+
+            if (child.nodeType === 1 && child.nodeName.toLowerCase() === name) return trim(child.textContent);
+        }
+
+        return '';
+    }
+
+    function readXml(text) {
+        var doc = new DOMParser().parseFromString(text, 'text/xml');
+
+        return doc && doc.documentElement && !doc.getElementsByTagName('parsererror').length ? doc : null;
+    }
+
+    function parsePlaylist(text, base) {
+        text = trim(String(text).replace(/^\uFEFF/, ''));
+
+        // Частая ошибка в таких плейлистах — голый & вне CDATA. Чиним и пробуем ещё раз
+        var doc = readXml(text) || readXml(text.replace(/<!\[CDATA\[[\s\S]*?\]\]>|&(?!#?\w+;)/g, function (part) {
+            return part === '&' ? '&amp;' : part;
+        }));
+
+        if (!doc || doc.documentElement.nodeName.toLowerCase() !== 'items') return null;
+
+        var result = { title: childText(doc.documentElement, 'playlist_name'), items: [] };
+        var nodes  = doc.getElementsByTagName('channel');
+
+        for (var i = 0; i < nodes.length; i++) {
+            var node   = nodes[i];
+            var stream = resolveUrl(childText(node, 'stream_url'), base);
+            var folder = resolveUrl(childText(node, 'playlist_url'), base);
+
+            if (!stream && !folder) continue;
+
+            var item = {
+                title: htmlText(childText(node, 'title')) || 'Без названия',
+                image: resolveUrl(childText(node, 'logo_30x30') || childText(node, 'logo'), base),
+                descr: childText(node, 'description'),
+                stream: stream,
+                folder: stream ? '' : folder,
+                search: !!childText(node, 'search_on'),
+                adult: childText(node, 'adult') === '1'
+            };
+
+            // Иконки папок — не постеры
+            if (/\/(folder|dir|search|next|prev)[^\/]*\.(png|svg|gif)$/i.test(item.image)) item.image = '';
+
+            result.items.push(item);
+        }
+
+        var next = resolveUrl(childText(doc.documentElement, 'next_page_url'), base);
+
+        if (next) result.items.push({ title: 'Следующая страница', image: '', descr: '', stream: '', folder: next });
+
+        return result;
+    }
+
+    /* ---------- Описание фильма ---------- */
+
+    // Текст без разметки. DOMParser не выполняет скрипты и не грузит картинки
+    function htmlText(html) {
+        if (!/[<&]/.test(html)) return trim(html);
+
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+
+        return trim((doc.body ? doc.body.textContent : '').replace(/\s+/g, ' '));
+    }
+
+    function details(item) {
+        if (item.details) return item.details;
+
+        var fields = {};
+        var html   = item.descr || '';
+        var find   = /<b>\s*([^<:]+?)\s*:?\s*<\/b>\s*:?([\s\S]*?)(?=<b>|<br|<\/?p\b|<hr|<\/table|$)/gi;
+        var match;
+
+        while ((match = find.exec(html))) {
+            var value = htmlText(match[2]);
+
+            if (value && value !== 'мин.') fields[htmlText(match[1]).toLowerCase()] = value;
+        }
+
+        var year = (item.title.match(/\(((?:19|20)\d\d)\)\s*$/) || [])[1] || fields['год'] || '';
+        var text = fields['описание'] || '';
+
+        // Описание в незнакомом формате показываем целиком
+        if (!text && !Object.keys(fields).length && html !== 'open') {
+            text = htmlText(html.replace(/<h\d[\s\S]*?<\/h\d>/gi, ' '));
+        }
+
+        item.details = {
+            name: item.title.replace(/\s*\((?:19|20)\d\d\)\s*$/, ''),
+            year: year,
+            rating: parseFloat(fields['рейтинг кинопоиска'] || fields['рейтинг'] || fields['рейтинг imdb']) || 0,
+            duration: fields['продолжительность'] || '',
+            genre: (fields['жанр'] || '').replace(/\s*,\s*/g, ', '),
+            country: fields['страна'] || '',
+            director: fields['режиссер'] || fields['режиссёр'] || '',
+            cast: fields['в ролях'] || '',
+            text: text
+        };
+
+        return item.details;
+    }
+
+    /* ---------- Загрузка ---------- */
+
+    var cache = [];
+
+    function load(network, url, success, fail) {
+        for (var i = 0; i < cache.length; i++) {
+            if (cache[i].url === url && Date.now() - cache[i].time < CACHE_LIFE) return success(cache[i].data);
+        }
+
+        network.timeout(TIMEOUT);
+
+        network.native(playable(url), function (text) {
+            var data = parsePlaylist(text, url);
+
+            if (!data) return fail('Ссылка открылась, но это не XML-плейлист');
+
+            // Пустой ответ и поиск не запоминаем, чтобы повтор всегда шёл на сервер
+            if (data.items.length) {
+                cache = cache.filter(function (one) { return one.url !== url; });
+                cache.push({ url: url, time: Date.now(), data: data });
+
+                if (cache.length > CACHE_SIZE) cache.shift();
+            }
+
+            success(data);
+        }, function (xhr) {
+            var status = xhr && xhr.status;
+
+            fail(status ? 'Сервер ответил ошибкой ' + status : 'Нет ответа от сервера. Проверьте ссылку и интернет');
+        }, false, { dataType: 'text' });
+    }
+
+    /* ---------- Источники ---------- */
+
+    function getSources() {
+        var list = Lampa.Storage.get(STORE, '[]');
+
+        return Array.isArray(list) ? list : [];
+    }
+
+    function setSources(list) {
+        Lampa.Storage.set(STORE, list);
+    }
+
+    /* ---------- Избранное ---------- */
+
+    function getFavorites() {
+        var list = Lampa.Storage.get(FAVORITES, '[]');
+
+        return Array.isArray(list) ? list : [];
+    }
+
+    function favoriteKey(item) {
+        return viewHash(item.stream || item.folder);
+    }
+
+    function isFavorite(item) {
+        var key = favoriteKey(item);
+
+        return getFavorites().some(function (one) { return favoriteKey(one) === key; });
+    }
+
+    // Возвращает true, если добавили, и false, если убрали
+    function toggleFavorite(item) {
+        var key  = favoriteKey(item);
+        var list = getFavorites();
+        var rest = list.filter(function (one) { return favoriteKey(one) !== key; });
+        var add  = rest.length === list.length;
+
+        // Храним разобранное описание, а не исходную разметку: так запись в несколько раз меньше
+        if (add) rest.unshift({ title: item.title, image: item.image, stream: item.stream, folder: item.folder, details: details(item) });
+
+        Lampa.Storage.set(FAVORITES, rest);
+
+        return add;
+    }
+
+    function toContent() {
+        Lampa.Controller.toggle('content');
+    }
+
+    function ask(title, value, done) {
+        Lampa.Input.edit({ title: title, value: value || '', free: true, nosave: true, confirmOnly: true, onCancel: toContent }, function (text) {
+            toContent();
+
+            text = trim(text);
+
+            if (text) done(text);
+        });
+    }
+
+    function push(params) {
+        params.component = COMPONENT;
+        params.page      = 1;
+
+        Lampa.Activity.push(params);
+    }
+
+    /* ---------- Экран ---------- */
+
+    function Component(object) {
+        var self     = this;
+        var network  = new Lampa.Reguest();
+        var scroll   = new Lampa.Scroll({ mask: true, over: true, step: 250 });
+        var html     = $('<div class="xmlcat"></div>');
+        var info     = $('<div class="xmlcat__info"><div class="xmlcat__name"></div><div class="xmlcat__meta"></div><div class="xmlcat__text"></div></div>');
+        var tools    = $('<div class="xmlcat__tools"></div>');
+        var grid     = $('<div class="xmlcat__grid"></div>');
+        var side     = $('<div class="xmlcat__side"><img class="xmlcat__poster"/><div class="xmlcat__about"><div class="xmlcat__name"></div><div class="xmlcat__meta"></div><div class="xmlcat__people"></div><div class="xmlcat__full"></div></div></div>');
+        var panes    = $('<div class="xmlcat__panes"></div>');
+        var view     = '';      // вид, в котором экран нарисован сейчас
+        var rows     = false;   // список слева, описание справа
+        var described = false;  // есть ли у элементов описания
+        var poster_timer;
+        var favorite_keys;
+        var updateTools = function () {};
+        var onToggle    = function () {};
+        var all      = [];
+        var items    = [];
+        var drawn    = 0;
+        var tiles    = false;
+        var heading  = object.title;   // название раздела из самого плейлиста: «24 часа. Сезон 1»
+        var last     = false;
+        var empty    = false;
+        var destroyed = false;
+
+        this.create = function () {
+            panes.append(scroll.render()).append(side);
+            html.append(info).append(panes);
+            scroll.minus(info);
+            scroll.append(tools);
+            scroll.append(grid);
+            scroll.onEnd = function () { drawMore(); };
+
+            if (object.favorites) build({ title: 'Избранное', items: getFavorites() });
+            else if (object.url) {
+                this.activity.loader(true);
+
+                load(network, object.url, build, showError);
+            }
+            else buildSources();
+
+            return this.render();
+        };
+
+        function ready() {
+            self.activity.loader(false);
+            self.activity.toggle();
+        }
+
+        function showError(text, title) {
+            if (destroyed) return;
+
+            empty = new Lampa.Empty({ title: title || 'Каталог не открылся', descr: text });
+
+            html.empty().append(empty.render());
+
+            ready();
+        }
+
+        /* Список источников */
+
+        function buildSources() {
+            info.addClass('xmlcat__info--short');
+            scroll.minus(info);
+
+            setInfo('Мои каталоги', '', 'Удерживайте OK на каталоге, чтобы переименовать или удалить его, а на фильме — чтобы добавить в избранное.');
+
+            tiles = true;
+            grid.addClass('xmlcat__grid--tiles');
+
+            var favorites = tile('Избранное');
+
+            favorites.on('hover:enter', function () { push({ url: '', favorites: true, title: 'Избранное' }); });
+
+            // Число обновляем при каждом возврате на этот экран
+            onToggle = function () {
+                favorites.find('.xmlcat-tile__count').text(getFavorites().length || '');
+            };
+
+            getSources().forEach(function (source, index) {
+                var card = tile(source.title);
+
+                card.on('hover:enter', function () {
+                    push({ url: source.url, title: source.title });
+                });
+
+                card.on('hover:long', function () { sourceMenu(source, index); });
+
+                addCard(card);
+            });
+
+            addCard(favorites);
+
+            var add = tile('Добавить ссылку', '+');
+
+            add.on('hover:enter', addSource);
+
+            addCard(add);
+
+            ready();
+        }
+
+        function reload() {
+            Lampa.Activity.replace({});
+        }
+
+        function addSource() {
+            ask('Ссылка на XML-каталог', '', function (text) {
+                var url = resolveUrl(/^[a-z][a-z0-9+.\-]*:\/\//i.test(text) ? text : 'http://' + text);
+
+                if (!url || !/^https?:\/\/[^\/\s]+\S*$/i.test(url)) return Lampa.Noty.show('Нужна ссылка, начинающаяся с http:// или https://');
+
+                if (getSources().some(function (one) { return one.url === url; })) return Lampa.Noty.show('Этот каталог уже добавлен');
+
+                self.activity.loader(true);
+
+                // Сохраняем только ссылку, которая действительно открывается
+                load(network, url, function (data) {
+                    if (destroyed) return;
+
+                    var list = getSources();
+
+                    list.push({ title: data.title || url.replace(/^https?:\/\/([^\/?#]+).*$/i, '$1'), url: url });
+
+                    setSources(list);
+                    reload();
+                }, function (error) {
+                    if (destroyed) return;
+
+                    self.activity.loader(false);
+                    Lampa.Noty.show(error);
+                });
+            });
+        }
+
+        function sourceMenu(source, index) {
+            Lampa.Select.show({
+                title: source.title,
+                items: [{ title: 'Переименовать', rename: true }, { title: 'Удалить', remove: true }],
+                onBack: toContent,
+                onSelect: function (action) {
+                    toContent();
+
+                    if (action.remove) {
+                        setSources(getSources().filter(function (one) { return one.url !== source.url; }));
+                        reload();
+                    }
+                    else ask('Название каталога', source.title, function (text) {
+                        var list = getSources();
+
+                        if (list[index]) list[index].title = text;
+
+                        setSources(list);
+                        reload();
+                    });
+                }
+            });
+        }
+
+        /* Содержимое каталога */
+
+        function build(data) {
+            if (destroyed) return;
+
+            // Поиск ставим первым, чтобы не листать до него весь список
+            all = data.items.filter(function (item) { return item.search; }).concat(data.items.filter(function (item) { return !item.search; }));
+
+            if (!all.length && object.favorites) return showError('Удерживайте OK на фильме или сериале и выберите «В избранное»', 'В избранном пусто');
+            if (!all.length) return showError(object.searching ? 'По запросу ничего не найдено' : 'В этом разделе пока пусто');
+
+            // Плитки вместо постеров — для папок и для серий, где у всех одна и та же картинка
+            var images = {};
+
+            all.forEach(function (item) { if (item.image) images[item.image] = true; });
+
+            var count = Object.keys(images).length;
+
+            tiles = !object.favorites && (!count || (count === 1 && all.length > 1));
+
+            described = all.some(function (item) { return details(item).text || details(item).year; });
+            heading   = data.title || object.title;
+
+            if (!tiles || all.length > 60) drawTools();
+
+            layout();
+
+            ready();
+        }
+
+        // Рисует экран в выбранном виде. Вызывается и при смене вида, место в списке сохраняется
+        function layout() {
+            view = currentView();
+            rows = view === 'list' && described;
+
+            html.toggleClass('xmlcat--rows', rows);
+            grid.toggleClass('xmlcat__grid--tiles', tiles && !rows);
+            grid.toggleClass('xmlcat__grid--big', view === 'big');
+            info.toggleClass('xmlcat__info--short', !described);
+
+            // В виде «список» верхней панели нет, и вся высота достаётся списку
+            if (rows) scroll.minus();
+            else scroll.minus(info);
+
+            Lampa.Layer.update(html[0]);
+
+            setInfo(heading);
+            applyView();
+            scroll.reset();
+
+            // Возврат на экран, который Lampa успела выгрузить из памяти
+            drawMore((object.focused || 0) + CHUNK);
+
+            last = items.length && object.focused ? grid.children()[object.focused] || false : false;
+        }
+
+        function applyView() {
+            var filter = (object.filter || '').toLowerCase();
+
+            items = all.filter(function (item) { return !filter || item.title.toLowerCase().indexOf(filter) >= 0; });
+
+            if (object.sort === 'title') items.sort(function (a, b) { return a.title.localeCompare(b.title); });
+            if (object.sort === 'year') items.sort(function (a, b) { return (details(b).year || 0) - (details(a).year || 0); });
+            if (object.sort === 'rating') items.sort(function (a, b) { return details(b).rating - details(a).rating; });
+
+            drawn = 0;
+            grid.empty();
+
+            if (!items.length) grid.append('<div class="xmlcat__none">Ничего не найдено</div>');
+
+            updateTools();
+        }
+
+        function drawTools() {
+            var find = $('<div class="xmlcat__button selector"></div>');
+            var sort = $('<div class="xmlcat__button selector"></div>');
+            var look = $('<div class="xmlcat__button selector"></div>');
+
+            function label() {
+                find.text(object.filter ? 'Найдено по «' + object.filter + '»: ' + items.length + ' — сбросить' : 'Найти в списке (' + all.length + ')');
+                sort.text('Порядок: ' + SORTS.filter(function (one) { return one.sort === (object.sort || ''); })[0].title.toLowerCase());
+                look.text('Вид: ' + VIEWS[currentView()].toLowerCase());
+            }
+
+            function redraw() {
+                object.focused = 0;
+
+                applyView();
+                drawMore();
+                toContent();
+            }
+
+            find.on('hover:enter', function () {
+                if (object.filter) {
+                    object.filter = '';
+
+                    return redraw();
+                }
+
+                ask('Найти в списке', '', function (text) {
+                    object.filter = text;
+
+                    redraw();
+                });
+            });
+
+            sort.on('hover:enter', function () {
+                Lampa.Select.show({
+                    title: 'Порядок',
+                    items: SORTS.map(function (one) {
+                        return { title: one.title, sort: one.sort, selected: one.sort === (object.sort || '') };
+                    }),
+                    onBack: toContent,
+                    onSelect: function (choice) {
+                        object.sort = choice.sort;
+
+                        redraw();
+                    }
+                });
+            });
+
+            look.on('hover:enter', function () {
+                Lampa.Select.show({
+                    title: 'Вид',
+                    items: Object.keys(VIEWS).map(function (key) {
+                        return { title: VIEWS[key], view: key, selected: key === currentView() };
+                    }),
+                    onBack: toContent,
+                    onSelect: function (choice) {
+                        Lampa.Storage.set(VIEW_PARAM, choice.view);
+
+                        toContent();
+                    }
+                });
+            });
+
+            find.add(sort).add(look).on('hover:focus', function () {
+                last = this;
+
+                scroll.update($(this), true);
+            });
+
+            if (all.length > 20) tools.append(find).append(sort);
+            if (described) tools.append(look);
+
+            updateTools = label;
+
+        }
+
+        function drawMore(upto) {
+            if (destroyed || drawn >= items.length) return;
+
+            favorite_keys = null;
+
+            var from  = drawn;
+            var to    = Math.min(items.length, Math.max(upto || 0, drawn + CHUNK));
+            var added = [];
+
+            for (; drawn < to; drawn++) {
+                var card = itemCard(items[drawn], drawn);
+
+                grid.append(card);
+                added.push(card[0]);
+            }
+
+            // Первую порцию подхватит start(), следующие добавляем в навигацию сами
+            var active = Lampa.Activity.active();
+
+            if (from && active && active.activity === self.activity && Lampa.Controller.enabled().name === 'content') {
+                Lampa.Controller.collectionAppend($(added));
+            }
+        }
+
+        function addCard(card) {
+            card.on('hover:focus', function () {
+                last = card[0];
+
+                scroll.update(card, true);
+            });
+
+            grid.append(card);
+        }
+
+        function tile(title, count) {
+            var card = $('<div class="xmlcat-tile selector"><div class="xmlcat-tile__title"></div><div class="xmlcat-tile__count"></div></div>');
+
+            card.find('.xmlcat-tile__title').text(title);
+            card.find('.xmlcat-tile__count').text(count || '');
+
+            return card;
+        }
+
+        function posterCard(item) {
+            var card = $('<div class="xmlcat-card selector"><div class="xmlcat-card__view"><img class="xmlcat-card__img"/></div><div class="xmlcat-card__title"></div><div class="xmlcat-card__year"></div></div>');
+            var view = card.find('.xmlcat-card__view');
+            var info = details(item);
+
+            card.find('.xmlcat-card__title').text(info.name);
+            card.find('.xmlcat-card__year').text(info.year);
+
+            if (info.rating) view.append($('<div class="xmlcat-card__rating"></div>').text(info.rating.toFixed(1)));
+
+            var img = card.find('img')[0];
+
+            img.onload  = function () { view.addClass('xmlcat-card__view--loaded'); };
+            img.onerror = function () { img.onerror = null; img.src = './img/img_broken.svg'; };
+
+            if (item.image) img.src = playable(item.image);
+            else img.src = './img/img_broken.svg';
+
+            return card;
+        }
+
+        // Отдельные серии, сезоны и папки в избранное не кладём: вне своего раздела они непонятны
+        function canFavorite(item) {
+            return !tiles && !item.search && (described || !!item.stream);
+        }
+
+        // Список избранного читаем один раз на порцию карточек, а не на каждую
+        function isFavoriteCached(item) {
+            if (!favorite_keys) {
+                favorite_keys = {};
+
+                getFavorites().forEach(function (one) { favorite_keys[favoriteKey(one)] = true; });
+            }
+
+            return !!favorite_keys[favoriteKey(item)];
+        }
+
+        function rowCard(item) {
+            var card = $('<div class="xmlcat-row selector"><div class="xmlcat-row__title"></div><div class="xmlcat-row__year"></div><div class="xmlcat-row__rating"></div></div>');
+            var d    = details(item);
+
+            card.find('.xmlcat-row__title').text(d.name);
+            card.find('.xmlcat-row__year').text(tiles ? '' : d.year);
+            card.find('.xmlcat-row__rating').text(d.rating && !tiles ? d.rating.toFixed(1) : '');
+
+            return card;
+        }
+
+        function itemCard(item, index) {
+            var card;
+
+            if (rows) card = rowCard(item);
+            else if (tiles) {
+                // «Боевик (1269)» — число в скобках у папки это количество
+                var count = item.folder ? item.title.match(/^(.*\S)\s*\((\d+)\)$/) : null;
+
+                card = tile(count ? count[1] : item.title, count ? count[2] : '');
+            }
+            else card = posterCard(item);
+
+            if (item.stream) {
+                (rows || tiles ? card : card.find('.xmlcat-card__view')).append(Lampa.Timeline.render(Lampa.Timeline.view(viewHash(item.stream))));
+            }
+
+            card.on('hover:focus', function () {
+                last = card[0];
+
+                object.focused = index;
+
+                scroll.update(card, true);
+                showItem(item);
+
+                if (index > drawn - 14) drawMore();
+            });
+
+            // Наведение указателем: описание меняем, а список не прокручиваем
+            card.on('hover:hover', function () {
+                last = card[0];
+
+                object.focused = index;
+
+                showItem(item);
+            });
+
+            card.on('hover:enter', function () {
+                object.focused = index;
+                last = card[0];
+
+                open(item);
+            });
+
+            if (canFavorite(item)) card.toggleClass('xmlcat--favorite', isFavoriteCached(item));
+
+            card.on('hover:long', function () { itemMenu(item, card); });
+
+            return card;
+        }
+
+        /* Верхняя панель */
+
+        function showSide(item) {
+            var d   = details(item);
+            var img = side.find('img')[0];
+
+            side.find('.xmlcat__name').text(d.name);
+            side.find('.xmlcat__meta').text(metaLine(d));
+            side.find('.xmlcat__people').text([d.director ? 'Режиссёр: ' + d.director : '', d.cast ? 'В ролях: ' + d.cast : ''].filter(Boolean).join('\n'));
+            side.find('.xmlcat__full').text(d.text);
+
+            // При быстром пролистывании не грузим постер каждой строки
+            clearTimeout(poster_timer);
+
+            img.style.visibility = 'hidden';
+            img.onload = function () { img.style.visibility = 'visible'; };
+
+            poster_timer = setTimeout(function () {
+                if (item.image) img.src = playable(item.image);
+            }, 150);
+        }
+
+        function setInfo(name, meta, text) {
+            info.find('.xmlcat__name').text(name || '');
+            info.find('.xmlcat__meta').text(meta || '');
+            info.find('.xmlcat__text').text(text || '');
+        }
+
+        function metaLine(d) {
+            return [d.year, d.rating ? 'КП ' + d.rating.toFixed(1) : '', d.duration, d.genre, d.country].filter(Boolean).join('  •  ');
+        }
+
+        function showItem(item) {
+            var d = details(item);
+
+            if (rows) return showSide(item);
+
+            // У папок описания нет — оставляем название раздела
+            if (d.text || d.year) setInfo(d.name, metaLine(d), d.text);
+            else setInfo(heading);
+        }
+
+        /* Действия */
+
+        function open(item) {
+            if (item.adult && Lampa.ParentalControl && Lampa.ParentalControl.enabled && Lampa.ParentalControl.enabled()) {
+                return Lampa.ParentalControl.query(function () {
+                    toContent();
+                    go(item);
+                }, toContent);
+            }
+
+            go(item);
+        }
+
+        function go(item) {
+            if (item.stream) play(item);
+            else if (item.search) {
+                ask('Поиск', '', function (text) {
+                    push({ url: withSearch(item.folder, text), title: 'Поиск: ' + text, searching: true });
+                });
+            }
+            else push({ url: item.folder, title: details(item).name.replace(/\s*\(\d+\)$/, '') });
+        }
+
+        function video(item) {
+            var name = details(item).name;
+
+            return {
+                title: tiles ? name : item.title,
+                url: playable(item.stream),
+                timeline: Lampa.Timeline.view(viewHash(item.stream))
+            };
+        }
+
+        function play(item) {
+            var first = video(item);
+            var list  = [first];
+
+            // Плейлист только для серий: после фильма не должен сам включиться соседний
+            if (tiles) {
+                list = all.filter(function (one) { return one.stream; }).map(function (one) {
+                    return one === item ? first : video(one);
+                });
+            }
+
+            var start = {};
+
+            for (var key in first) start[key] = first[key];
+
+            if (tiles && heading) start.title = heading + ' — ' + first.title;
+
+            start.playlist = list;
+
+            Lampa.Player.play(start);
+            Lampa.Player.playlist(list);
+        }
+
+        function itemMenu(item, card) {
+            var d    = details(item);
+            var menu = [{ title: item.stream ? 'Смотреть' : 'Открыть', open: true }];
+
+            if (canFavorite(item)) menu.push({ title: isFavorite(item) ? 'Убрать из избранного' : 'В избранное', favorite: true });
+            if (d.text || d.cast) menu.push({ title: 'Описание', about: true });
+            if (d.year && Lampa.Search && Lampa.Search.open) menu.push({ title: 'Найти в Lampa', subtitle: 'Карточка фильма, трейлеры, похожее', find: true });
+
+            if (item.stream && Lampa.Timeline.view(viewHash(item.stream)).percent) menu.push({ title: 'Сбросить отметку просмотра', reset: true });
+
+            Lampa.Select.show({
+                title: d.name,
+                items: menu,
+                onBack: toContent,
+                onSelect: function (action) {
+                    toContent();
+
+                    if (action.open) open(item);
+                    if (action.about) about(item);
+                    if (action.favorite) {
+                        var added = toggleFavorite(item);
+
+                        card.toggleClass('xmlcat--favorite', added);
+
+                        Lampa.Noty.show(added ? 'Добавлено в избранное' : 'Убрано из избранного');
+
+                        if (object.favorites) {
+                            object.focused = Math.max(0, (object.focused || 0) - 1);
+
+                            reload();
+                        }
+                    }
+                    if (action.find) Lampa.Search.open({ input: d.name });
+                    if (action.reset) Lampa.Timeline.update({ hash: viewHash(item.stream), percent: 0, time: 0, duration: 0 });
+                }
+            });
+        }
+
+        function about(item) {
+            var d    = details(item);
+            var body = $('<div class="xmlcat-about"></div>');
+
+            [metaLine(d), d.director ? 'Режиссёр: ' + d.director : '', d.cast ? 'В ролях: ' + d.cast : '', d.text].forEach(function (line) {
+                if (line) body.append($('<p></p>').text(line));
+            });
+
+            Lampa.Modal.open({
+                title: '',
+                html: body,
+                size: 'medium',
+                onBack: function () {
+                    Lampa.Modal.close();
+                    toContent();
+                }
+            });
+
+            // Название из источника вставляем текстом, а не разметкой
+            body.prepend($('<div class="xmlcat-about__name"></div>').text(item.title));
+        }
+
+        /* Жизненный цикл */
+
+        this.start = function () {
+            var active = Lampa.Activity.active();
+
+            if (active && active.activity !== this.activity) return;
+
+            if (empty) return empty.start();
+
+            Lampa.Controller.add('content', {
+                link: this,
+                invisible: true,
+                toggle: function () {
+                    // Вид могли сменить кнопкой, в настройках или на другом экране
+                    if (all.length && view !== currentView()) layout();
+
+                    onToggle();
+
+                    Lampa.Controller.collectionSet(scroll.render());
+                    Lampa.Controller.collectionFocus(last && $.contains(html[0], last) ? last : grid.find('.selector')[0] || false, scroll.render());
+                },
+                left: function () {
+                    if (Navigator.canmove('left')) Navigator.move('left');
+                    else Lampa.Controller.toggle('menu');
+                },
+                right: function () { Navigator.move('right'); },
+                up: function () {
+                    if (Navigator.canmove('up')) Navigator.move('up');
+                    else Lampa.Controller.toggle('head');
+                },
+                down: function () {
+                    if (Navigator.canmove('down')) Navigator.move('down');
+                },
+                back: function () { Lampa.Activity.backward(); }
+            });
+
+            Lampa.Controller.toggle('content');
+        };
+
+        this.pause = function () {};
+        this.stop  = function () {};
+
+        this.render = function (js) {
+            return js ? html[0] : html;
+        };
+
+        this.destroy = function () {
+            destroyed = true;
+
+            clearTimeout(poster_timer);
+            network.clear();
+            scroll.destroy();
+            html.remove();
+
+            all = items = [];
+        };
+    }
+
+    /* ---------- Стили ---------- */
+
+    var CSS =
+        '.xmlcat__info{padding:1.2em 1.5em 1em;height:10.6em;overflow:hidden;box-sizing:border-box}' +
+        '.xmlcat__info--short{height:6.4em}' +
+        '.xmlcat__name{font-size:2em;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+        '.xmlcat__meta{margin-top:.4em;opacity:.7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+        '.xmlcat__meta:empty{display:none}' +
+        '.xmlcat__text{margin-top:.5em;font-size:1.1em;line-height:1.35;max-width:62em;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}' +
+        '.xmlcat__panes{display:-webkit-box;display:-webkit-flex;display:flex}' +
+        '.xmlcat__panes>.scroll{width:100%;-webkit-flex-shrink:0;flex-shrink:0}' +
+        '.xmlcat__side{display:none}' +
+        '.xmlcat--rows .xmlcat__info{display:none}' +
+        '.xmlcat--rows .xmlcat__panes>.scroll{width:44%}' +
+        '.xmlcat--rows .xmlcat__grid{display:block;padding:.3em 1.5em 2em}' +
+        '.xmlcat--rows .xmlcat__side{display:block;width:56%;padding:1.5em 2em 0 1em;box-sizing:border-box}' +
+        '.xmlcat__poster{float:left;width:15em;height:21.75em;object-fit:cover;border-radius:.8em;margin-right:1.8em;background:rgba(255,255,255,.08)}' +
+        '.xmlcat__about{overflow:hidden}' +
+        '.xmlcat__side .xmlcat__name,.xmlcat__side .xmlcat__meta{white-space:normal}' +
+        '.xmlcat__side .xmlcat__meta{font-size:1.1em;line-height:1.4}' +
+        '.xmlcat__people{margin-top:.8em;line-height:1.45;opacity:.7;white-space:pre-line;max-height:8.7em;overflow:hidden}' +
+        '.xmlcat__full{margin-top:.9em;font-size:1.2em;line-height:1.45;max-height:17.4em;overflow:hidden}' +
+        '.xmlcat-row{position:relative;display:-webkit-box;display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center;padding:.75em 1em;margin-bottom:.3em;border-radius:.6em}' +
+        '.xmlcat-row.focus{background:#fff;color:#000}' +
+        '.xmlcat-row__title{font-size:1.25em;line-height:1.25;-webkit-flex:1;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+        '.xmlcat-row__year{margin-left:1em;opacity:.6}' +
+        '.xmlcat-row__rating{margin-left:1em;width:2em;text-align:right;font-weight:600}' +
+        '.xmlcat-row .time-line{position:absolute;left:1em;right:1em;bottom:.2em}' +
+        '.xmlcat-row.focus .time-line{background:rgba(0,0,0,.2)}' +
+        '.xmlcat-row.focus .time-line>div{background:#000}' +
+        '.xmlcat__grid--big .xmlcat-card{width:20%}' +
+        '.xmlcat__tools{padding:.3em 1.5em 0;display:-webkit-box;display:-webkit-flex;display:flex;-webkit-flex-wrap:wrap;flex-wrap:wrap}' +
+        '.xmlcat__tools:empty{display:none}' +
+        '.xmlcat__button{padding:.6em 1em;margin:0 .8em .8em 0;border-radius:.6em;background:rgba(255,255,255,.12)}' +
+        '.xmlcat__button.focus{background:#fff;color:#000}' +
+        '.xmlcat__grid{padding:.5em .75em 2em;display:-webkit-box;display:-webkit-flex;display:flex;-webkit-flex-wrap:wrap;flex-wrap:wrap}' +
+        '.xmlcat__none{padding:1em .75em;font-size:1.3em;opacity:.7}' +
+        '.xmlcat-card{width:14.28%;padding:0 .75em 1.5em;box-sizing:border-box}' +
+        '.xmlcat-card__view{position:relative;padding-bottom:145%;border-radius:.8em;background:rgba(255,255,255,.08)}' +
+        '.xmlcat-card__img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;border-radius:.8em;opacity:0}' +
+        '.xmlcat-card__view--loaded .xmlcat-card__img{opacity:1}' +
+        '.xmlcat-card.focus .xmlcat-card__view:after{content:"";position:absolute;top:-.4em;left:-.4em;right:-.4em;bottom:-.4em;border:.25em solid #fff;border-radius:1.1em}' +
+        '.xmlcat-card__rating{position:absolute;right:.5em;top:.5em;padding:.15em .45em;border-radius:.4em;background:rgba(0,0,0,.7);font-weight:600}' +
+        '.xmlcat-card .time-line{position:absolute;left:.6em;right:.6em;bottom:.6em}' +
+        '.xmlcat-card.xmlcat--favorite .xmlcat-card__view:before{content:"\\2665";position:absolute;z-index:1;left:.4em;top:.4em;padding:.1em .4em;border-radius:.4em;background:rgba(0,0,0,.7);color:#ff5a6e;font-size:1.1em}' +
+        '.xmlcat-row.xmlcat--favorite .xmlcat-row__title:before{content:"\\2665";margin-right:.5em;color:#ff5a6e}' +
+        '.xmlcat-card__title{margin-top:.7em;font-size:1.1em;line-height:1.25;max-height:2.5em;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}' +
+        '.xmlcat-card__year{margin-top:.2em;opacity:.6}' +
+        '.xmlcat-tile{position:relative;width:31.3%;margin:0 1% 1.2em;padding:1.3em 1.2em;box-sizing:border-box;border-radius:.8em;background:rgba(255,255,255,.1);display:-webkit-box;display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center}' +
+        '.xmlcat-tile.focus{background:#fff;color:#000}' +
+        '.xmlcat-tile__title{font-size:1.3em;line-height:1.25;-webkit-flex:1;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}' +
+        '.xmlcat-tile__count{margin-left:.8em;font-size:1.1em;opacity:.6}' +
+        '.xmlcat-tile .time-line{position:absolute;left:1.2em;right:1.2em;bottom:.5em}' +
+        '.xmlcat-tile.focus .time-line{background:rgba(0,0,0,.2)}' +
+        '.xmlcat-tile.focus .time-line>div{background:#000}' +
+        '.xmlcat-about{font-size:1.2em;line-height:1.5}' +
+        '.xmlcat-about__name{font-size:1.5em;font-weight:600}' +
+        '@media screen and (max-width:767px){' +
+            '.xmlcat__info{height:auto;padding-bottom:.6em}.xmlcat__text{-webkit-line-clamp:2}' +
+            '.xmlcat--rows .xmlcat__panes>.scroll{width:100%}.xmlcat--rows .xmlcat__side{display:none}.xmlcat__grid--big .xmlcat-card{width:50%}' +
+            '.xmlcat-card{width:33.33%}.xmlcat-tile{width:98%}' +
+        '}';
+
+    /* ---------- Запуск ---------- */
+
+    function init() {
+        $('head').append($('<style></style>').text(CSS));
+
+        var button = $('<li class="menu__item selector"><div class="menu__ico">' + ICON + '</div><div class="menu__text">' + NAME + '</div></li>');
+
+        button.on('hover:enter', function () {
+            push({ url: '', title: NAME });
+        });
+
+        $('.menu .menu__list').eq(0).append(button);
+    }
+
+    Lampa.Manifest.plugins = {
+        type: 'plugin',
+        version: VERSION,
+        name: NAME,
+        description: 'Каталоги из XML-плейлистов ForkPlayer',
+        component: COMPONENT
+    };
+
+    Lampa.Component.add(COMPONENT, Component);
+
+    Lampa.SettingsApi.addComponent({ component: COMPONENT, name: NAME, icon: ICON });
+
+    Lampa.SettingsApi.addParam({
+        component: COMPONENT,
+        param: { name: VIEW_PARAM, type: 'select', values: VIEWS, 'default': 'grid' },
+        field: { name: 'Вид списка', description: 'Как показывать фильмы и сериалы в каталоге' }
+    });
+
+    if (window.appready) init();
+    else {
+        Lampa.Listener.follow('app', function (e) {
+            if (e.type === 'ready') init();
+        });
+    }
+})();
