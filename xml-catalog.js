@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.4.0';
+    var VERSION   = '1.4.1';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -186,7 +186,9 @@
             if (value && value !== 'мин.') fields[htmlText(match[1]).toLowerCase()] = value;
         }
 
-        var year = (item.title.match(/\(((?:19|20)\d\d)\)\s*$/) || [])[1] || fields['год'] || '';
+        // У папки без описания число в скобках — количество, даже если похоже на год: «Сериалы (2014)»
+        var plain = !item.stream && (!html || html === 'open');
+        var year  = plain ? '' : (item.title.match(/\(((?:19|20)\d\d)\)\s*$/) || [])[1] || fields['год'] || '';
         var text = fields['описание'] || '';
 
         // Описание в незнакомом формате показываем целиком
@@ -195,7 +197,7 @@
         }
 
         item.details = {
-            name: item.title.replace(/\s*\((?:19|20)\d\d\)\s*$/, ''),
+            name: plain ? item.title : item.title.replace(/\s*\((?:19|20)\d\d\)\s*$/, ''),
             year: year,
             rating: parseFloat(fields['рейтинг кинопоиска'] || fields['рейтинг'] || fields['рейтинг imdb']) || 0,
             duration: fields['продолжительность'] || '',
@@ -605,6 +607,7 @@
             // Число обновляем при каждом возврате на этот экран
             onToggle = function () {
                 favorites.find('.xmlcat-tile__count').text(getFavorites().length || '');
+                grid.toggleClass('xmlcat__grid--lines', currentView() === 'list');
 
                 drawRecent();
             };
@@ -834,7 +837,7 @@
         // Рисует экран в выбранном виде. Вызывается и при смене вида, место в списке сохраняется
         function layout() {
             view = currentView();
-            rows = view === 'list' && described;
+            rows = view === 'list';
 
             html.toggleClass('xmlcat--rows', rows);
             grid.toggleClass('xmlcat__grid--tiles', tiles && !rows);
@@ -1031,13 +1034,22 @@
             return !!favorite_keys[favoriteKey(item)];
         }
 
+        // «Боевик (1269)» — число в скобках у папки это количество
+        function folderCount(item) {
+            return item.folder ? item.title.match(/^(.*\S)\s*\((\d+)\)$/) : null;
+        }
+
         function rowCard(item) {
             var card = $('<div class="xmlcat-row selector"><div class="xmlcat-row__title"></div><div class="xmlcat-row__year"></div><div class="xmlcat-row__rating"></div></div>');
             var d    = details(item);
 
-            card.find('.xmlcat-row__title').text(d.name);
-            card.find('.xmlcat-row__year').text(tiles ? '' : d.year);
-            card.find('.xmlcat-row__rating').text(d.rating && !tiles ? d.rating.toFixed(1) : '');
+            var count = tiles ? folderCount(item) : null;
+
+            card.find('.xmlcat-row__title').text(count ? count[1] : d.name);
+            card.find('.xmlcat-row__year').text(tiles ? (count ? count[2] : '') : d.year);
+
+            if (tiles) card.find('.xmlcat-row__rating').remove();
+            else card.find('.xmlcat-row__rating').text(d.rating ? d.rating.toFixed(1) : '');
 
             return card;
         }
@@ -1047,8 +1059,7 @@
 
             if (rows) card = rowCard(item);
             else if (tiles) {
-                // «Боевик (1269)» — число в скобках у папки это количество
-                var count = item.folder ? item.title.match(/^(.*\S)\s*\((\d+)\)$/) : null;
+                var count = folderCount(item);
 
                 card = tile(count ? count[1] : item.title, count ? count[2] : '');
             }
@@ -1098,8 +1109,30 @@
             var d   = details(item);
             var img = side.find('img')[0];
 
-            side.find('.xmlcat__name').text(d.name);
-            side.find('.xmlcat__meta').text(metaLine(d, item.stream));
+            var name = d.name;
+            var meta = metaLine(d, item.stream);
+
+            if (tiles && item.stream) {
+                // Серия: крупно название сериала, под ним сама серия
+                var percent = percentOf(item.stream);
+
+                name = heading;
+                meta = [d.name, percent ? 'просмотрено ' + percent + '%' : '', meta].filter(Boolean).join('  •  ');
+            }
+            else if (tiles) {
+                var count = folderCount(item);
+
+                if (count) {
+                    name = count[1];
+                    meta = 'В разделе: ' + count[2];
+                }
+            }
+
+            // У разделов картинки нет, место под постер не занимаем
+            img.style.display = item.image ? '' : 'none';
+
+            side.find('.xmlcat__name').text(name);
+            side.find('.xmlcat__meta').text(meta);
             side.find('.xmlcat__people').text([d.director ? 'Режиссёр: ' + d.director : '', d.cast ? 'В ролях: ' + d.cast : ''].filter(Boolean).join('\n'));
             side.find('.xmlcat__full').text(d.text);
 
@@ -1358,6 +1391,7 @@
         '.xmlcat-card__title{margin-top:.7em;font-size:1.1em;line-height:1.25;max-height:2.5em;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}' +
         '.xmlcat-card__year{margin-top:.2em;opacity:.6}' +
         '.xmlcat-tile{position:relative;width:31.3%;margin:0 1% 1.2em;padding:1.3em 1.2em;box-sizing:border-box;border-radius:.8em;background:rgba(255,255,255,.1);display:-webkit-box;display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center}' +
+        '.xmlcat__grid--lines .xmlcat-tile{width:98%;margin-bottom:.4em;padding-top:.8em;padding-bottom:.8em}' +
         '.xmlcat-tile.focus{background:#fff;color:#000}' +
         '.xmlcat-tile__title{font-size:1.3em;line-height:1.25;-webkit-flex:1;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}' +
         '.xmlcat-tile__count{margin-left:.8em;font-size:1.1em;opacity:.6}' +
