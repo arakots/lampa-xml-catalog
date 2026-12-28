@@ -11,13 +11,13 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.5.0';
+    var VERSION   = '1.5.1';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
     var FAVORITES = 'xml_catalog_favorites';
     var HISTORY   = 'xml_catalog_history';
-    var QUALITY   = 'xml_catalog_quality';
+    var QUALITY   = 'xml_catalog_quality2';
 
     var CHUNK      = 36;              // сколько карточек дорисовывать за раз
     var CACHE_SIZE = 6;               // сколько разобранных списков держать в памяти
@@ -426,7 +426,23 @@
 
     var watching = { hash: '', ticks: 0 };
 
-    // Системный плеер Tizen сам знает битрейт открытого видео
+    /*
+     * Битрейт, объявленный в самом потоке. Поле Bit_rate из getCurrentStreamInfo не годится:
+     * на телевизоре оно равно 100 Мбит/с у любого фильма. На случай такой же заглушки здесь
+     * неправдоподобные значения отбрасываем.
+     */
+    function tizenBitrate() {
+        try {
+            var numbers = String(window.webapis.avplay.getStreamingProperty('AVAILABLE_BITRATE')).match(/\d+/g) || [];
+
+            return numbers.map(Number).filter(function (one) { return one >= 2e5 && one <= 8e7; }).sort(function (a, b) { return b - a; })[0] || 0;
+        }
+        catch (e) {
+            return 0;
+        }
+    }
+
+    // Размер кадра и битрейт видео, открытого в системном плеере Tizen
     function readTizenPlayer() {
         try {
             var streams = window.webapis.avplay.getCurrentStreamInfo();
@@ -436,7 +452,7 @@
 
                 var extra = JSON.parse(streams[i].extra_info);
 
-                return { width: parseInt(extra.Width, 10) || 0, height: parseInt(extra.Height, 10) || 0, bitrate: parseInt(extra.Bit_rate, 10) || 0 };
+                return { width: parseInt(extra.Width, 10) || 0, height: parseInt(extra.Height, 10) || 0, bitrate: tizenBitrate() };
             }
         }
         catch (e) {}
@@ -467,7 +483,7 @@
         }
 
         // Строка под названием в самом плеере
-        try { Lampa.PlayerInfo.set('bitrate', bitrateText(known[3])); }
+        try { if (known[3]) Lampa.PlayerInfo.set('bitrate', bitrateText(known[3])); }
         catch (err) {}
     }
 
@@ -1506,6 +1522,10 @@
         $('head').append($('<style></style>').text(CSS));
 
         initBackdrop();
+
+        // До 1.5.1 здесь копился ложный битрейт, который сообщал плеер
+        try { window.localStorage.removeItem('xml_catalog_quality'); }
+        catch (e) {}
 
         var button = $('<li class="menu__item selector"><div class="menu__ico">' + ICON + '</div><div class="menu__text">' + NAME + '</div></li>');
 
