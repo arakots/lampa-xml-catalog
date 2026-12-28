@@ -11,15 +11,19 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.2.0';
+    var VERSION   = '1.3.0';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
     var FAVORITES = 'xml_catalog_favorites';
+    var HISTORY   = 'xml_catalog_history';
 
     var CHUNK      = 36;              // сколько карточек дорисовывать за раз
     var CACHE_SIZE = 6;               // сколько разобранных списков держать в памяти
     var CACHE_LIFE = 10 * 60 * 1000;
+    var HISTORY_SIZE = 40;            // сколько начатых фильмов и сериалов помнить
+    var HISTORY_SHOW = 7;             // сколько показывать на первом экране: один ряд постеров
+    var WATCHED      = 90;            // с этого процента считаем просмотренным, как и сама Lampa
     var TIMEOUT    = 40000;           // большие списки весят несколько мегабайт
 
     var ICON = '<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
@@ -280,6 +284,98 @@
         return add;
     }
 
+    /* ---------- Просмотр и история ---------- */
+
+    // Что сейчас отдано плееру: метка просмотра -> функция, создающая запись истории
+    var session = {};
+
+    function getHistory() {
+        var list = Lampa.Storage.get(HISTORY, '[]');
+
+        return Array.isArray(list) ? list : [];
+    }
+
+    function forget(key) {
+        Lampa.Storage.set(HISTORY, getHistory().filter(function (one) { return one.key !== key; }));
+    }
+
+    function remember(record) {
+        var list = getHistory().filter(function (one) { return one.key !== record.key; });
+
+        list.unshift(record);
+
+        Lampa.Storage.set(HISTORY, list.slice(0, HISTORY_SIZE));
+    }
+
+    function percentOf(stream) {
+        return Lampa.Timeline.view(viewHash(stream)).percent || 0;
+    }
+
+    // Начатое и не досмотренное. Сериал остаётся в списке, пока в сезоне есть следующая серия
+    function unfinished() {
+        return getHistory().filter(function (one) {
+            var percent = percentOf(one.stream);
+
+            return one.list ? percent < WATCHED || one.next : percent > 0 && percent < WATCHED;
+        }).slice(0, HISTORY_SHOW);
+    }
+
+    /*
+     * list — что положить в плейлист плеера.
+     * options.series  — это серии: подписываем их названием сериала и помним одной записью
+     * options.heading — название сериала
+     * options.url     — адрес списка серий
+     * options.hidden  — не запоминать в «Продолжить просмотр»
+     */
+    function startPlayback(item, list, options) {
+        session = {};
+
+        var videos = list.map(function (one, index) {
+            var hash = viewHash(one.stream);
+            var name = details(one).name;
+
+            if (!options.hidden) session[hash] = function () {
+                var next = list[index + 1];
+
+                return {
+                    key: options.series ? viewHash(options.url) : hash,
+                    title: options.series ? options.heading : one.title,
+                    image: one.image,
+                    stream: one.stream,
+                    details: options.series ? null : details(one),
+                    list: options.series ? options.url : '',
+                    episode: options.series ? name : '',
+                    next: options.series && next ? details(next).name : ''
+                };
+            };
+
+            return {
+                title: options.series ? name : one.title,
+                url: playable(one.stream),
+                timeline: Lampa.Timeline.view(hash)
+            };
+        });
+
+        var first = videos[list.indexOf(item)];
+        var start = {};
+
+        for (var key in first) start[key] = first[key];
+
+        if (options.series && options.heading) start.title = options.heading + ' — ' + first.title;
+
+        start.playlist = videos;
+
+        Lampa.Player.play(start);
+        Lampa.Player.playlist(videos);
+    }
+
+    // Приходит и при запуске, и при каждом переключении серии внутри плеера
+    function onPlayerStart(data) {
+        var record = data && data.timeline && session[data.timeline.hash];
+
+        if (record) remember(record());
+    }
+
     function toContent() {
         Lampa.Controller.toggle('content');
     }
@@ -310,6 +406,7 @@
         var html     = $('<div class="xmlcat"></div>');
         var info     = $('<div class="xmlcat__info"><div class="xmlcat__name"></div><div class="xmlcat__meta"></div><div class="xmlcat__text"></div></div>');
         var tools    = $('<div class="xmlcat__tools"></div>');
+        var recent   = $('<div class="xmlcat__recent"></div>');
         var grid     = $('<div class="xmlcat__grid"></div>');
         var side     = $('<div class="xmlcat__side"><img class="xmlcat__poster"/><div class="xmlcat__about"><div class="xmlcat__name"></div><div class="xmlcat__meta"></div><div class="xmlcat__people"></div><div class="xmlcat__full"></div></div></div>');
         var panes    = $('<div class="xmlcat__panes"></div>');
@@ -334,6 +431,7 @@
             html.append(info).append(panes);
             scroll.minus(info);
             scroll.append(tools);
+            if (!object.url && !object.favorites) scroll.append(recent);
             scroll.append(grid);
             scroll.onEnd = function () { drawMore(); };
 
@@ -369,7 +467,7 @@
             info.addClass('xmlcat__info--short');
             scroll.minus(info);
 
-            setInfo('Мои каталоги', '', 'Удерживайте OK на каталоге, чтобы переименовать или удалить его, а на фильме — чтобы добавить в избранное.');
+            homeInfo();
 
             tiles = true;
             grid.addClass('xmlcat__grid--tiles');
@@ -381,6 +479,8 @@
             // Число обновляем при каждом возврате на этот экран
             onToggle = function () {
                 favorites.find('.xmlcat-tile__count').text(getFavorites().length || '');
+
+                drawRecent();
             };
 
             getSources().forEach(function (source, index) {
@@ -404,6 +504,118 @@
             addCard(add);
 
             ready();
+        }
+
+        function homeInfo() {
+            setInfo('Мои каталоги', '', 'Удерживайте OK на каталоге, чтобы переименовать или удалить его, а на фильме — чтобы добавить в избранное.');
+        }
+
+        /* Продолжить просмотр */
+
+        function drawRecent() {
+            var list = unfinished();
+            var now  = JSON.stringify(list.map(function (one) { return [one.key, one.stream, percentOf(one.stream) >= WATCHED]; }));
+
+            // Полоски просмотра Lampa обновляет сама, перерисовываем только при смене состава
+            if (recent.data('drawn') === now) return;
+
+            recent.data('drawn', now).empty();
+
+            if (!list.length) return;
+
+            recent.append('<div class="xmlcat__heading">Продолжить просмотр</div>');
+
+            var row = $('<div class="xmlcat__grid"></div>');
+
+            list.forEach(function (record) { row.append(recentCard(record)); });
+
+            recent.append(row).append('<div class="xmlcat__heading">Каталоги</div>');
+        }
+
+        function recentCard(record) {
+            var ended   = percentOf(record.stream) >= WATCHED;
+            var episode = ended ? record.next : record.episode;
+            var item    = { title: record.title, image: record.image, descr: '' };
+
+            if (record.details) item.details = record.details;
+
+            var card = posterCard(item);
+            var name = details(item).name;
+
+            if (episode) card.find('.xmlcat-card__year').text(episode);
+            if (!ended) card.find('.xmlcat-card__view').append(Lampa.Timeline.render(Lampa.Timeline.view(viewHash(record.stream))));
+
+            function show() {
+                last = card[0];
+
+                var percent = ended ? 0 : percentOf(record.stream);
+
+                setInfo(name, [episode || details(item).year, percent ? 'просмотрено ' + percent + '%' : ''].filter(Boolean).join('  •  '));
+            }
+
+            card.on('hover:focus', function () {
+                show();
+                scroll.update(card, true);
+            });
+
+            card.on('hover:hover', show);
+            card.on('hover:enter', function () { resume(record); });
+            card.on('hover:long', function () { recentMenu(record, name); });
+
+            return card;
+        }
+
+        function resume(record) {
+            var item = { title: record.title, image: record.image, stream: record.stream, details: record.details, descr: '' };
+
+            if (!record.list) return startPlayback(item, [item], {});
+
+            self.activity.loader(true);
+
+            load(network, record.list, function (data) {
+                if (destroyed) return;
+
+                self.activity.loader(false);
+
+                var list  = data.items.filter(function (one) { return one.stream; });
+                var index = -1;
+
+                list.forEach(function (one, i) { if (viewHash(one.stream) === viewHash(record.stream)) index = i; });
+
+                // Серию убрали или переложили — показываем список серий
+                if (index < 0) return push({ url: record.list, title: record.title });
+
+                if (percentOf(record.stream) >= WATCHED && list[index + 1]) index++;
+
+                startPlayback(list[index], list, { series: true, heading: record.title, url: record.list });
+            }, function (error) {
+                if (destroyed) return;
+
+                self.activity.loader(false);
+                Lampa.Noty.show(error);
+            });
+        }
+
+        function recentMenu(record, name) {
+            var menu = [{ title: 'Продолжить', resume: true }];
+
+            if (record.list) menu.push({ title: 'Список серий', list: true });
+
+            menu.push({ title: 'Убрать из списка', subtitle: 'Место просмотра сохранится', remove: true });
+
+            Lampa.Select.show({
+                title: name,
+                items: menu,
+                onBack: toContent,
+                onSelect: function (action) {
+                    if (action.remove) forget(record.key);
+
+                    toContent();
+
+                    if (action.resume) resume(record);
+                    if (action.list) push({ url: record.list, title: record.title });
+                }
+            });
         }
 
         function reload() {
@@ -640,6 +852,7 @@
             card.on('hover:focus', function () {
                 last = card[0];
 
+                homeInfo();
                 scroll.update(card, true);
             });
 
@@ -812,43 +1025,20 @@
             if (item.stream) play(item);
             else if (item.search) {
                 ask('Поиск', '', function (text) {
-                    push({ url: withSearch(item.folder, text), title: 'Поиск: ' + text, searching: true });
+                    push({ url: withSearch(item.folder, text), title: 'Поиск: ' + text, searching: true, adult: !!object.adult });
                 });
             }
-            else push({ url: item.folder, title: details(item).name.replace(/\s*\(\d+\)$/, '') });
-        }
-
-        function video(item) {
-            var name = details(item).name;
-
-            return {
-                title: tiles ? name : item.title,
-                url: playable(item.stream),
-                timeline: Lampa.Timeline.view(viewHash(item.stream))
-            };
+            else push({ url: item.folder, title: details(item).name.replace(/\s*\(\d+\)$/, ''), adult: !!(item.adult || object.adult) });
         }
 
         function play(item) {
-            var first = video(item);
-            var list  = [first];
-
             // Плейлист только для серий: после фильма не должен сам включиться соседний
-            if (tiles) {
-                list = all.filter(function (one) { return one.stream; }).map(function (one) {
-                    return one === item ? first : video(one);
-                });
-            }
-
-            var start = {};
-
-            for (var key in first) start[key] = first[key];
-
-            if (tiles && heading) start.title = heading + ' — ' + first.title;
-
-            start.playlist = list;
-
-            Lampa.Player.play(start);
-            Lampa.Player.playlist(list);
+            startPlayback(item, tiles ? all.filter(function (one) { return one.stream; }) : [item], {
+                series: tiles,
+                heading: heading,
+                url: object.url,
+                hidden: object.adult
+            });
         }
 
         function itemMenu(item, card) {
@@ -930,7 +1120,7 @@
                     onToggle();
 
                     Lampa.Controller.collectionSet(scroll.render());
-                    Lampa.Controller.collectionFocus(last && $.contains(html[0], last) ? last : grid.find('.selector')[0] || false, scroll.render());
+                    Lampa.Controller.collectionFocus(last && $.contains(html[0], last) ? last : recent.find('.selector')[0] || grid.find('.selector')[0] || false, scroll.render());
                 },
                 left: function () {
                     if (Navigator.canmove('left')) Navigator.move('left');
@@ -1005,6 +1195,7 @@
         '.xmlcat__button{padding:.6em 1em;margin:0 .8em .8em 0;border-radius:.6em;background:rgba(255,255,255,.12)}' +
         '.xmlcat__button.focus{background:#fff;color:#000}' +
         '.xmlcat__grid{padding:.5em .75em 2em;display:-webkit-box;display:-webkit-flex;display:flex;-webkit-flex-wrap:wrap;flex-wrap:wrap}' +
+        '.xmlcat__heading{padding:1em 1.15em .2em;font-size:1.3em;font-weight:600}' +
         '.xmlcat__none{padding:1em .75em;font-size:1.3em;opacity:.7}' +
         '.xmlcat-card{width:14.28%;padding:0 .75em 1.5em;box-sizing:border-box}' +
         '.xmlcat-card__view{position:relative;padding-bottom:145%;border-radius:.8em;background:rgba(255,255,255,.08)}' +
@@ -1055,6 +1246,8 @@
     };
 
     Lampa.Component.add(COMPONENT, Component);
+
+    Lampa.Player.listener.follow('start', onPlayerStart);
 
     Lampa.SettingsApi.addComponent({ component: COMPONENT, name: NAME, icon: ICON });
 
