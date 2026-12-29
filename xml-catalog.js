@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.6.1';
+    var VERSION   = '1.6.2';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -27,6 +27,8 @@
     var QUALITY_SIZE = 1000;          // для скольких видео помнить битрейт
     var WATCHED      = 90;            // с этого процента считаем просмотренным, как и сама Lampa
     var RESTORE_WAIT = 12000;         // сколько ждать, пока телевизор вернёт видео после своего меню
+    var KEEP_PLAYING = 5 * 60 * 1000; // сколько фильм идёт под меню телевизора, потом отпускаем плеер
+    var FROZEN_WAIT  = 10000;         // не сдвинулся за это время после меню — открываем заново
     var REOPEN_TIME  = 40000;         // ошибка в это время после меню считается вызванной меню
     var TIMEOUT    = 40000;           // большие списки весят несколько мегабайт
 
@@ -496,6 +498,9 @@
      * возвращает его через restoreAsync. Если телевизор на это не отвечает, Lampa ждёт вечно
      * и откладывает запуск любого следующего видео до перезагрузки. Поэтому ждём не дольше
      * RESTORE_WAIT и сообщаем Lampa об ошибке: она снимает блокировку.
+     *
+     * Фильмы из каталога под меню не останавливаем вовсе: иначе не видно, как меняется
+     * картинка при настройке изображения. Плеер отпускаем, только если меню открыто долго.
      */
     function guardRestore() {
         var av = window.webapis && window.webapis.avplay;
@@ -503,8 +508,52 @@
         if (!av || typeof av.restoreAsync !== 'function') return;
 
         var restore = av.restoreAsync;
+        var suspend = av.suspend;
+        var kept    = 0;      // таймер отложенной остановки; не 0 — фильм идёт под меню
+
+        function keepPlaying() {
+            clearTimeout(kept);
+            kept = 0;
+
+            if (!current) return suspend.call(av);
+
+            kept = setTimeout(function () {
+                kept = 0;
+
+                try { if (document.hidden && current) suspend.call(av); }
+                catch (e) {}
+            }, KEEP_PLAYING);
+        }
+
+        // Плеер не останавливали: возвращать нечего, если телевизор сам его не закрыл
+        function stillPlaying(success, failure) {
+            var state = av.getState();
+
+            if (state !== 'PLAYING' && state !== 'PAUSED') return failure({ name: 'PlayerClosedError' });
+
+            var film = current;
+            var time = av.getCurrentTime();
+
+            success();
+
+            setTimeout(function () {
+                try {
+                    if (!film || film !== current || document.hidden || av.getState() !== 'PLAYING' || av.getCurrentTime() !== time) return;
+                }
+                catch (e) { return; }
+
+                Lampa.PlayerVideo.listener.send('error', { error: 'Видео остановилось после меню телевизора', fatal: true });
+            }, FROZEN_WAIT);
+        }
 
         function guarded(url, time, prepare, success, failure) {
+            if (kept) {
+                clearTimeout(kept);
+                kept = 0;
+
+                return stillPlaying(success, failure);
+            }
+
             var done = false;
 
             function once(call) {
@@ -538,7 +587,12 @@
             }
         }
 
-        try { av.restoreAsync = guarded; }
+        try {
+            av.restoreAsync = guarded;
+
+            // Одно без другого нельзя: после пропущенной остановки обычный возврат не сработает
+            if (av.restoreAsync === guarded && typeof suspend === 'function') av.suspend = keepPlaying;
+        }
         catch (e) {}
 
         document.addEventListener('visibilitychange', function () {
@@ -546,6 +600,7 @@
         });
     }
 
+    var current  = null; // фильм из каталога, открытый в плеере
     var returned = 0;    // когда вернулись из меню; 0 — перезапуск уже использован
 
     // Обработчик ошибки видео: после меню телевизора один раз открываем его заново с того же места
@@ -656,6 +711,7 @@
         var record = session[hash];
 
         watching = { hash: played[hash] ? hash : '', ticks: 0 };
+        current  = played[hash] ? data : null;
 
         if (record) remember(record());
     }
@@ -1725,6 +1781,7 @@
     guardRestore();
 
     Lampa.Player.listener.follow('start', onPlayerStart);
+    Lampa.Player.listener.follow('destroy', function () { current = null; });
     if (Lampa.PlayerVideo) Lampa.PlayerVideo.listener.follow('timeupdate', onPlayerTime);
 
     Lampa.SettingsApi.addComponent({ component: COMPONENT, name: NAME, icon: ICON });
