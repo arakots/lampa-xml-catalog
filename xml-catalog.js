@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.6.0';
+    var VERSION   = '1.6.1';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -26,6 +26,8 @@
     var HISTORY_SHOW = 7;             // сколько показывать на первом экране: один ряд постеров
     var QUALITY_SIZE = 1000;          // для скольких видео помнить битрейт
     var WATCHED      = 90;            // с этого процента считаем просмотренным, как и сама Lampa
+    var RESTORE_WAIT = 12000;         // сколько ждать, пока телевизор вернёт видео после своего меню
+    var REOPEN_TIME  = 40000;         // ошибка в это время после меню считается вызванной меню
     var TIMEOUT    = 40000;           // большие списки весят несколько мегабайт
 
     var ICON = '<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
@@ -487,6 +489,77 @@
         catch (err) {}
     }
 
+    /* ---------- Возврат из меню телевизора ---------- */
+
+    /*
+     * Когда поверх видео открывают меню телевизора, Lampa отпускает плеер (suspend), а потом
+     * возвращает его через restoreAsync. Если телевизор на это не отвечает, Lampa ждёт вечно
+     * и откладывает запуск любого следующего видео до перезагрузки. Поэтому ждём не дольше
+     * RESTORE_WAIT и сообщаем Lampa об ошибке: она снимает блокировку.
+     */
+    function guardRestore() {
+        var av = window.webapis && window.webapis.avplay;
+
+        if (!av || typeof av.restoreAsync !== 'function') return;
+
+        var restore = av.restoreAsync;
+
+        function guarded(url, time, prepare, success, failure) {
+            var done = false;
+
+            function once(call) {
+                return function (value) {
+                    if (done) return;
+
+                    done = true;
+                    clearTimeout(timer);
+
+                    if (call) call(value);
+                };
+            }
+
+            var fail  = once(failure);
+            var timer = setTimeout(function () {
+                // Плеер остался на полпути, без закрытия он не откроет следующее видео
+                try { av.stop(); } catch (e) {}
+                try { av.close(); } catch (e) {}
+
+                fail({ name: 'RestoreTimeoutError' });
+            }, RESTORE_WAIT);
+
+            try {
+                return restore.call(av, url, time, prepare, once(success), fail);
+            }
+            catch (e) {
+                done = true;
+                clearTimeout(timer);
+
+                throw e;
+            }
+        }
+
+        try { av.restoreAsync = guarded; }
+        catch (e) {}
+
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden) returned = Date.now();
+        });
+    }
+
+    var returned = 0;    // когда вернулись из меню; 0 — перезапуск уже использован
+
+    // Обработчик ошибки видео: после меню телевизора один раз открываем его заново с того же места
+    function reopen(video, open) {
+        if (!returned || Date.now() - returned > REOPEN_TIME) return;
+
+        returned = 0;
+
+        // Закрываем сами: после неудачного возврата плеер может остаться открытым
+        try { window.webapis.avplay.close(); } catch (e) {}
+
+        open(video.url);
+    }
+
     /* ---------- Просмотр и история ---------- */
 
     // Что сейчас отдано плееру: метка просмотра -> функция, создающая запись истории
@@ -559,7 +632,8 @@
             return {
                 title: options.series ? name : one.title,
                 url: playable(one.stream),
-                timeline: Lampa.Timeline.view(hash)
+                timeline: Lampa.Timeline.view(hash),
+                error: reopen
             };
         });
 
@@ -1647,6 +1721,8 @@
     };
 
     Lampa.Component.add(COMPONENT, Component);
+
+    guardRestore();
 
     Lampa.Player.listener.follow('start', onPlayerStart);
     if (Lampa.PlayerVideo) Lampa.PlayerVideo.listener.follow('timeupdate', onPlayerTime);
