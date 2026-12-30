@@ -1,7 +1,7 @@
 /*
  * XML Каталог — плагин для Lampa.
  * Открывает XML-плейлисты формата ForkPlayer (<items><channel>...</channel></items>):
- * папки, списки фильмов, сезоны и серии, поиск.
+ * папки, списки фильмов, сезоны и серии, поиск. Понимает и медиатеки VPortal (portal::[key:...]http://...).
  *
  * Код намеренно на ES5: плагин не проходит сборку, а браузеры старых ТВ не знают ES6.
  */
@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.6.2';
+    var VERSION   = '1.7.0';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -162,12 +162,159 @@
     }
 
     function withSearch(url, query) {
+        var portal = readPortal(url);
+
+        if (portal) {
+            // Место для запроса портал отмечает сам: {USERINPUT}
+            for (var name in portal.request) {
+                if (typeof portal.request[name] === 'string') portal.request[name] = portal.request[name].split('{USERINPUT}').join(query);
+            }
+
+            return portalUrl(portal.base, portal.request);
+        }
+
         return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'search=' + encodeURIComponent(query);
     }
 
     // Метка просмотра не должна зависеть от токена в параметрах ссылки
     function viewHash(url) {
+        var portal = readPortal(url);
+
+        // У папок портала адрес один на всех, отличается только запрос. Ключ в метку не входит
+        if (portal) {
+            var parts = Object.keys(portal.request).filter(function (name) { return name !== 'key'; }).sort().map(function (name) {
+                return name + '=' + portal.request[name];
+            });
+
+            return Lampa.Utils.hash('xml_catalog' + portal.base.replace(/^https?:/i, '') + parts.join('&'));
+        }
+
         return Lampa.Utils.hash('xml_catalog' + url.replace(/^https?:/i, '').replace(/[?#].*$/, ''));
+    }
+
+    /* ---------- Медиатеки VPortal ---------- */
+
+    /*
+     * Портал отвечает на POST-запросы к одному адресу. Чтобы папки портала вели себя как обычные
+     * (кэш, избранное, «Продолжить просмотр»), запрос хранится в самой ссылке после #portal=
+     */
+    var PORTAL_MARK = '#portal=';
+
+    function portalUrl(base, request) {
+        return base + PORTAL_MARK + encodeURIComponent(JSON.stringify(request));
+    }
+
+    function readPortal(url) {
+        var at = String(url || '').indexOf(PORTAL_MARK);
+
+        if (at < 0) return null;
+
+        try { return { base: url.slice(0, at), request: JSON.parse(decodeURIComponent(url.slice(at + PORTAL_MARK.length))) }; }
+        catch (e) { return null; }
+    }
+
+    // Ссылка из кабинета: portal::[key:КЛЮЧ]http://адрес
+    function portalLink(text) {
+        var parts = trim(text).match(/^portal::\s*\[\s*key:\s*([^\]]+?)\s*\]\s*(\S+)$/i);
+
+        if (!parts) return '';
+
+        var base = resolveUrl(/^https?:\/\//i.test(parts[2]) ? parts[2] : 'http://' + parts[2]).replace(/#.*$/, '');
+
+        // Без косой черты в конце сервер отвечает переадресацией, а POST её не всегда переживает
+        if (base && base.indexOf('?') < 0 && !/\/$/.test(base)) base += '/';
+
+        return base ? portalUrl(base, { key: parts[1] }) : '';
+    }
+
+    function parsePortal(text, portal) {
+        var data;
+
+        try { data = JSON.parse(text); }
+        catch (e) { return null; }
+
+        if (!data) return null;
+
+        // Одиночный фильм приходит без списка
+        var list = Array.isArray(data.items) ? data.items : data.url && data.type === 'stream' ? [data] : null;
+
+        if (!list) return null;
+
+        // Ключ всегда свой, из ссылки пользователя
+        function link(request) {
+            var full = {};
+
+            for (var name in request) full[name] = request[name];
+
+            full.key = portal.request.key;
+
+            return portalUrl(portal.base, full);
+        }
+
+        var result = { title: trim(data.title), items: [] };
+        var next   = null;
+        var count  = 0;
+
+        list.forEach(function (one) {
+            if (!one) return;
+            if (one.type === 'next') { next = one.request; return; }
+
+            count++;
+
+            var stream = one.type === 'stream' ? resolveUrl(one.url, portal.base) : '';
+
+            if (!stream && !one.request) return;
+
+            var image = resolveUrl(one.img || one.imglr, portal.base);
+
+            result.items.push({
+                title: htmlText(trim(one.title)) || 'Без названия',
+                image: /^https?:\/\/none$/i.test(image) ? '' : image,
+                descr: '',
+                stream: stream,
+                folder: stream ? '' : link(one.request),
+                search: false,
+                adult: false,
+                details: {
+                    name: htmlText(trim(one.title)) || 'Без названия',
+                    year: one.year ? String(one.year) : '',
+                    rating: 0,
+                    duration: one.duration ? one.duration + ' мин.' : '',
+                    genre: '', country: '', director: '', cast: '',
+                    text: htmlText(trim(one.description))
+                }
+            });
+        });
+
+        // Список приходит частями. Запрос следующей части — текущий с другим offset
+        var offset = (parseInt(portal.request.offset, 10) || 0) + count;
+        var total  = parseInt(data.count, 10) || 0;
+        var more   = {};
+
+        for (var name in portal.request) more[name] = portal.request[name];
+
+        if (count && total && portal.request.cmd) {
+            if (offset < total) {
+                more.offset = offset;
+                result.more = link(more);
+            }
+        }
+        else if (count && next) {
+            for (var field in next) more[field] = next[field];
+
+            result.more = link(more);
+        }
+
+        // Та же часть ещё раз — признак сервера, который не понял запрос
+        if (result.more === portalUrl(portal.base, portal.request)) result.more = '';
+
+        result.total = total;
+
+        var search = data.controls && data.controls.search && data.controls.search.request;
+
+        if (search) result.items.unshift({ title: 'Поиск', image: '', descr: '', stream: '', folder: link(search), search: true, adult: false });
+
+        return result;
     }
 
     /* ---------- Разбор XML ---------- */
@@ -285,20 +432,34 @@
 
     var cache = [];
 
-    function load(network, url, success, fail) {
+    // part — часть длинного списка: в кэш её не кладём, она станет частью целого
+    function load(network, url, success, fail, part) {
         for (var i = 0; i < cache.length; i++) {
             if (cache[i].url === url && Date.now() - cache[i].time < CACHE_LIFE) return success(cache[i].data);
         }
 
         network.timeout(TIMEOUT);
 
-        network.native(playable(url), function (text) {
-            var data = parsePlaylist(text, url);
+        var portal = readPortal(url);
+        var body   = false;
+        var params = { dataType: 'text' };
 
-            if (!data) return fail('Ссылка открылась, но это не XML-плейлист');
+        if (portal) {
+            var request = { app: 'lampa' };
+
+            for (var name in portal.request) request[name] = portal.request[name];
+
+            body = JSON.stringify(request);
+            params.headers = { 'Content-Type': 'application/json' };
+        }
+
+        network.native(playable(portal ? portal.base : url), function (text) {
+            var data = portal ? parsePortal(text, portal) : parsePlaylist(text, url);
+
+            if (!data) return fail(portal ? 'Сервер ответил, но это не медиатека VPortal' : 'Ссылка открылась, но это не XML-плейлист');
 
             // Пустой ответ и поиск не запоминаем, чтобы повтор всегда шёл на сервер
-            if (data.items.length) {
+            if (data.items.length && !part) {
                 cache = cache.filter(function (one) { return one.url !== url; });
                 cache.push({ url: url, time: Date.now(), data: data });
 
@@ -310,7 +471,7 @@
             var status = xhr && xhr.status;
 
             fail(status ? 'Сервер ответил ошибкой ' + status : 'Нет ответа от сервера. Проверьте ссылку и интернет');
-        }, false, { dataType: 'text' });
+        }, body, params);
     }
 
     /* ---------- Источники ---------- */
@@ -859,6 +1020,8 @@
         var last     = false;
         var empty    = false;
         var destroyed = false;
+        var source    = null;    // загруженный список; у портала он догружается частями
+        var loading   = false;
 
         this.create = function () {
             panes.append(scroll.render()).append(side);
@@ -1084,10 +1247,10 @@
         }
 
         function addSource() {
-            ask('Ссылка на XML-каталог', '', function (text) {
-                var url = resolveUrl(/^[a-z][a-z0-9+.\-]*:\/\//i.test(text) ? text : 'http://' + text);
+            ask('Ссылка на каталог: XML или portal::', '', function (text) {
+                var url = portalLink(text) || resolveUrl(/^[a-z][a-z0-9+.\-]*:\/\//i.test(text) ? text : 'http://' + text);
 
-                if (!url || !/^https?:\/\/[^\/\s]+\S*$/i.test(url)) return Lampa.Noty.show('Нужна ссылка, начинающаяся с http:// или https://');
+                if (!url || !/^https?:\/\/[^\/\s]+\S*$/i.test(url)) return Lampa.Noty.show('Нужна ссылка, начинающаяся с http://, https:// или portal::');
 
                 if (getSources().some(function (one) { return one.url === url; })) return Lampa.Noty.show('Этот каталог уже добавлен');
 
@@ -1140,6 +1303,8 @@
 
         function build(data) {
             if (destroyed) return;
+
+            source = data;
 
             // Поиск ставим первым, чтобы не листать до него весь список
             all = data.items.filter(function (item) { return item.search; }).concat(data.items.filter(function (item) { return !item.search; }));
@@ -1222,9 +1387,12 @@
             var look = $('<div class="xmlcat__button selector"></div>');
 
             function label() {
+                look.text('Вид: ' + VIEWS[currentView()].toLowerCase());
+
+                if (source.more) return find.text('Всего: ' + (source.total || 'много') + ', список догружается при прокрутке');
+
                 find.text(object.filter ? 'Найдено по «' + object.filter + '»: ' + items.length + ' — сбросить' : 'Найти в списке (' + all.length + ')');
                 sort.text('Порядок: ' + SORTS.filter(function (one) { return one.sort === (object.sort || ''); })[0].title.toLowerCase());
-                look.text('Вид: ' + VIEWS[currentView()].toLowerCase());
             }
 
             function redraw() {
@@ -1236,6 +1404,8 @@
             }
 
             find.on('hover:enter', function () {
+                if (source.more) return Lampa.Noty.show('Чтобы найти фильм, откройте «Поиск» на первой странице этой медиатеки');
+
                 if (object.filter) {
                     object.filter = '';
 
@@ -1285,20 +1455,56 @@
                 scroll.update($(this), true);
             });
 
-            if (all.length > 20) tools.append(find).append(sort);
+            // Искать и сортировать можно только в целом списке
+            if (all.length > 20) tools.append(find).append(source.more ? '' : sort);
             if (described) tools.append(look);
 
             updateTools = label;
 
         }
 
+        // Следующая часть списка портала
+        function loadMore(upto) {
+            if (loading || !source || !source.more) return;
+
+            loading = true;
+
+            var url = source.more;
+
+            load(network, url, function (data) {
+                loading = false;
+
+                if (destroyed) return;
+
+                // Список лежит и в кэше: при возврате на экран он будет уже догруженным
+                source.items = source.items.concat(data.items);
+                source.more  = data.items.length ? data.more : '';
+
+                all   = all.concat(data.items);
+                items = items.concat(data.items);
+
+                updateTools();
+                drawMore(upto);
+            }, function (error) {
+                loading = false;
+
+                if (!destroyed) Lampa.Noty.show(error);
+            }, true);
+        }
+
         function drawMore(upto) {
-            if (destroyed || drawn >= items.length) return;
+            if (destroyed) return;
+
+            // Докуда рисовать. После догрузки части граница та же, иначе список скачался бы целиком
+            var need = upto || drawn + CHUNK;
+
+            if (need > items.length) loadMore(need);
+            if (drawn >= items.length || need <= drawn) return;
 
             favorite_keys = null;
 
             var from  = drawn;
-            var to    = Math.min(items.length, Math.max(upto || 0, drawn + CHUNK));
+            var to    = Math.min(items.length, need);
             var added = [];
 
             for (; drawn < to; drawn++) {
