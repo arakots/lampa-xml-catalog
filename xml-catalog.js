@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.7.0';
+    var VERSION   = '1.7.1';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -1888,9 +1888,10 @@
 
     /* ---------- Стили ---------- */
 
+    // Фон проявляется те же 0,3 с, что и экраны Lampa: мгновенное включение видно как вспышка
     var CSS =
-        '.xmlcat-backdrop{position:fixed;top:0;left:0;right:0;bottom:0;display:none}' +
-        '.xmlcat-backdrop--on.xmlcat-backdrop--here{display:block}' +
+        '.xmlcat-backdrop{position:fixed;top:0;left:0;right:0;bottom:0;opacity:0;visibility:hidden;-webkit-transition:opacity .3s,visibility .3s;transition:opacity .3s,visibility .3s}' +
+        '.xmlcat-backdrop--on.xmlcat-backdrop--here{opacity:1;visibility:visible}' +
         '.xmlcat__info{padding:1.2em 1.5em 1em;height:10.6em;overflow:hidden;box-sizing:border-box}' +
         '.xmlcat__info--short{height:6.4em}' +
         '.xmlcat__name{font-size:2em;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
