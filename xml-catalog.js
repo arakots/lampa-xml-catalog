@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.8.0';
+    var VERSION   = '1.8.1';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -791,7 +791,7 @@
 
     /*
      * Качает начало адреса и считает байты. Плейлист дочитывает до конца, видео — не дольше limit мс.
-     * done(null) — ошибка, done({ wait, time, bytes, text }) — время до первого ответа, всего, размер
+     * done(null, причина) — ошибка, done({ wait, time, bytes, text }) — время до первого ответа, всего, размер
      */
     function measure(url, limit, done) {
         var xhr    = new XMLHttpRequest();
@@ -800,7 +800,7 @@
         var ended  = false;
         var list   = false;
 
-        function finish(ok) {
+        function finish(ok, reason) {
             if (ended) return;
 
             ended = true;
@@ -815,11 +815,11 @@
 
             xhr.abort();
 
-            done(ok ? result : null);
+            done(ok ? result : null, reason);
         }
 
         // Сервер молчит — это ошибка, видео идёт слишком долго — считаем по тому, что пришло
-        var timer = setTimeout(function () { finish(result.bytes > 0 && !list); }, limit);
+        var timer = setTimeout(function () { finish(result.bytes > 0 && !list, 'сервер не ответил за ' + Math.round(limit / 1000) + ' секунд'); }, limit);
 
         xhr.open('GET', playable(url), true);
 
@@ -830,7 +830,7 @@
 
             result.wait = Date.now() - began;
 
-            if (xhr.status >= 400) return finish(false);
+            if (xhr.status >= 400) return finish(false, 'сервер ответил ошибкой ' + xhr.status);
 
             list = /mpegurl/i.test(xhr.getResponseHeader('Content-Type') || '') || /\.m3u8?([?#]|$)/i.test(url);
         };
@@ -841,8 +841,10 @@
             if (!list && e.loaded > SPEED_BYTES) finish(true);
         };
 
-        xhr.onload  = function () { finish(xhr.status < 400); };
-        xhr.onerror = function () { finish(false); };
+        xhr.onload  = function () { finish(true); };
+
+        // Браузер не говорит, что именно случилось: нет связи или сервер отдаёт видео только плееру
+        xhr.onerror = function () { finish(false, 'нет связи с сервером видео, или он не разрешает такую проверку. Если фильм при этом идёт, верно второе'); };
 
         xhr.send();
 
@@ -861,7 +863,7 @@
 
     /*
      * Повторяет то, что делает плеер при запуске: список качеств, список частей, первые части видео.
-     * done(null) или done({ start, speed, need }): мс до первого байта видео, бит/с, сколько нужно фильму
+     * done(null, причина) или done({ start, speed, need }): мс до первого байта видео, бит/с, сколько нужно фильму
      */
     function checkSpeed(stream, done) {
         var cancel = null;
@@ -871,22 +873,22 @@
         var bytes  = 0;
         var time   = 0;
 
-        function step(url, limit, next) {
-            cancel = measure(url, limit, function (result) {
-                if (!result) return total();
+        function step(name, url, limit, next) {
+            cancel = measure(url, limit, function (result, reason) {
+                if (!result) return total(name + ': ' + reason);
 
                 next(result);
             });
         }
 
-        function total() {
-            done(bytes && time ? { start: start, speed: bytes * 8000 / time, need: need, stub: stub } : null);
+        function total(reason) {
+            done(bytes && time ? { start: start, speed: bytes * 8000 / time, need: need, stub: stub } : null, reason || 'сервер прислал пустой ответ');
         }
 
         function parts(urls) {
             if (!urls.length || time > SPEED_TIME || bytes > SPEED_BYTES) return total();
 
-            step(urls[0], 20000, function (result) {
+            step('Видео', urls[0], 20000, function (result) {
                 if (!bytes) start += result.wait;
 
                 bytes += result.bytes;
@@ -902,7 +904,7 @@
             parts(lines.filter(function (line) { return line.charAt(0) !== '#'; }).slice(0, 8).map(function (line) { return resolveUrl(line, url); }));
         }
 
-        step(stream, 20000, function (first) {
+        step('Ссылка на фильм', stream, 20000, function (first) {
             // Обычный файл, без списков
             if (!first.text) {
                 start = first.wait;
@@ -933,7 +935,7 @@
                 }
             });
 
-            if (!url) return done(null);
+            if (!url) return done(null, 'сервер прислал список без видео');
 
             // parseMaster узнаёт заглушку «превышен лимит просмотров»
             need = best ? best.bitrate : top;
@@ -941,7 +943,7 @@
 
             url = resolveUrl(url, stream);
 
-            step(url, 20000, function (second) {
+            step('Список частей', url, 20000, function (second) {
                 start += second.time;
 
                 media(second.text, url);
@@ -2217,9 +2219,9 @@
         function askQuality(item) {
             var hash = viewHash(item.stream);
 
-            function done(found) {
+            function done(found, reason) {
                 if (destroyed) return;
-                if (!found) return Lampa.Noty.show('Сервер не сообщил битрейт. Возможно, превышен лимит одновременных просмотров');
+                if (!found) return Lampa.Noty.show('Сервер не сообщил битрейт: ' + reason);
 
                 saveQuality(hash, found.width, found.height, found.bitrate);
 
@@ -2232,15 +2234,20 @@
             if ((findQuality(hash) || [])[3]) return Lampa.Noty.show(details(item).name + ': ' + qualityText(item.stream));
 
             network.timeout(15000);
-            network.native(playable(item.stream), function (text) { done(parseMaster(text, item.stream)); }, function () { done(null); }, false, { dataType: 'text' });
+            network.native(playable(item.stream), function (text) {
+                done(parseMaster(text, item.stream), /#EXT-X-STREAM-INF/.test(text) ? 'похоже, превышен лимит одновременных просмотров' : 'в ответе его нет');
+            }, function (xhr) {
+                done(null, xhr && xhr.status ? 'ошибка ' + xhr.status : 'нет ответа');
+            }, false, { dataType: 'text' });
         }
 
         function askSpeed(item) {
-            var cancel = checkSpeed(item.stream, function (found) {
+            var cancel = checkSpeed(item.stream, function (found, reason) {
                 Lampa.Loading.stop();
 
                 if (destroyed) return;
-                if (!found) return Lampa.Noty.show('Видео не загрузилось: сервер не ответил или превышен лимит одновременных просмотров');
+                // Окном, а не короткой подсказкой: текст нужно успеть прочитать или снять на фото
+                if (!found) return showText(item.title, ['Проверка не удалась.', reason, list_time ? 'Последний список загружен за ' + seconds(list_time) : '']);
 
                 showText(item.title, speedReport(found));
             });
