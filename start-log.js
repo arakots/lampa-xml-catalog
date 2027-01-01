@@ -14,7 +14,7 @@
 
     window.start_log_plugin = true;
 
-    var VERSION   = '1.1.0';
+    var VERSION   = '1.2.0';
     var NAME      = 'Журнал запуска';
     var COMPONENT = 'start_log';
     var STORE     = 'start_log_list';
@@ -23,6 +23,8 @@
     var LINK_MAX  = 1100;     // длиннее — QR-код слишком мелкий для камеры
 
     var KEEP      = 10;       // сколько запусков помнить
+    var PAUSE     = 2500;     // таймер опоздал сильнее — страница стояла
+    var FILES     = 6;        // сколько самых долгих файлов показывать
     var SLOW      = 3000;     // этап дольше этого считаем задержкой
     var MAIN_WAIT = 60000;    // сколько ждать главный экран
     var RECHECK   = 65000;    // Lampa ждёт ответа расширения минуту, после этого уточняем запись
@@ -46,6 +48,36 @@
     var origin = window.performance && performance.timing ? performance.timing.navigationStart : 0;
     var steps  = {};       // шаг Lampa -> время от начала запуска
     var record = null;
+    var pauses = [];       // когда страница не работала: { at, time, hidden }, мс от начала запуска
+    var hidden = document.hidden;
+
+    // Таймер на секунду. Сработал намного позже — страница стояла: телевизор был занят или Lampa свёрнута
+    function watchPauses() {
+        var before = Date.now();
+
+        document.addEventListener('visibilitychange', function () { if (document.hidden) hidden = true; });
+
+        var timer = setInterval(function () {
+            var now = Date.now();
+
+            if (now - before > PAUSE) pauses.push({ at: Math.round(before - origin), time: now - before - 1000, hidden: hidden });
+
+            before = now;
+            hidden = document.hidden;
+
+            if (record && now > record.date + RECHECK) clearInterval(timer);
+        }, 1000);
+    }
+
+    // Простой счёт одинаковой длины: сколько мс он занимает на этом телевизоре
+    function measureCpu() {
+        var began = Date.now();
+        var sum   = 0;
+
+        for (var i = 0; i < 3000000; i++) sum = (sum * 31 + i) % 1000003;
+
+        return sum < 0 ? 0 : Date.now() - began;
+    }
 
     function seconds(ms) {
         return (ms / 1000).toFixed(1).replace('.', ',') + ' с';
@@ -120,6 +152,19 @@
         });
     }
 
+    // Самые долгие файлы, кроме расширений: по ним видно, какой сервер держал запуск
+    function readFiles(end, plugins) {
+        var own = {};
+
+        plugins.forEach(function (one) { own[one.url] = true; });
+
+        return resources().filter(function (one) {
+            return one.duration >= 1000 && one.startTime < end && !own[shortUrl(one.name)];
+        }).sort(function (a, b) { return b.duration - a.duration; }).slice(0, FILES).map(function (one) {
+            return { url: shortUrl(one.name), at: Math.round(one.startTime), time: Math.round(one.duration) };
+        });
+    }
+
     function collect(content) {
         var stages = [];
         var at     = 0;
@@ -149,7 +194,9 @@
         stage('plugins', 'Загрузка расширений', steps['Show app']);
         stage('main', content ? 'Главный экран' : 'Главный экран (не дождались)', content || Date.now() - origin);
 
-        var data = { date: record ? record.date : Date.now(), total: Math.round(at), stages: stages, plugins: readPlugins() };
+        var data = { date: record ? record.date : Date.now(), total: Math.round(at), stages: stages, plugins: readPlugins(), pauses: pauses, cpu: measureCpu() };
+
+        data.files = readFiles(at, data.plugins);
 
         // Подробности есть, только если файл лежит на том же сайте, что и страница
         if (app && app.requestStart) {
@@ -235,6 +282,16 @@
             }
         });
 
+        (data.pauses || []).forEach(function (one) {
+            body.append(note('На ' + seconds(one.at) + ' страница стояла ' + seconds(one.time) + (one.hidden ? ': Lampa была свёрнута' : ': телевизор был занят')));
+        });
+
+        if (data.files && data.files.length) {
+            body.append('<div class="startlog__title">Самые долгие файлы</div>');
+
+            data.files.forEach(function (one) { body.append(line(one.url, one.time, data.files[0].time, one.time >= SLOW)); });
+        }
+
         if (data.plugins.length) {
             body.append('<div class="startlog__title">Расширения (загружаются одновременно)</div>');
 
@@ -292,7 +349,11 @@
 
         lines.push('runs: ' + getList().map(function (one) { return short(one.total); }).join(' '));
         lines.push('start page: ' + page + (page === 'last' && last && last.component ? ' ' + last.component : ''));
-        lines.push(agent);
+        lines.push(agent + ', cpu ' + data.cpu + ' ms');
+        lines.push('pauses: ' + ((data.pauses || []).map(function (one) { return short(one.time) + '@' + short(one.at) + (one.hidden ? ' hidden' : ''); }).slice(0, 8).join(', ') || 'none'));
+
+        (data.files || []).forEach(function (one) { lines.push('file ' + short(one.time) + '@' + short(one.at) + ' ' + publicUrl(one.url)); });
+
         lines.push('plugins: ' + data.plugins.length);
 
         data.plugins.slice(0, limit).forEach(function (one) { lines.push(short(one.time) + ' ' + publicUrl(one.url)); });
@@ -417,6 +478,8 @@
     }
 
     if (!origin) return;
+
+    watchPauses();
 
     readSteps();
 
