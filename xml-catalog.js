@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.8.2';
+    var VERSION   = '1.8.3';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -26,6 +26,7 @@
     var NEWS_DAYS    = 30;            // за сколько дней показывать новые фильмы
     var NEWS_LIFE    = 30 * 60 * 1000;
     var NEWS_PARTS   = 3;             // сколько частей длинного раздела новинок читать
+    var NEWS_SPAN    = 3000;          // насколько номер фильма в медиатеке может отставать от самого нового
     var SEEN_SIZE    = 3000;          // о скольких фильмах помнить, когда они появились
     var DIRECT_WAIT  = 6000;          // сколько ждать конечный адрес фильма из медиатеки
     var HISTORY_SIZE = 40;            // сколько начатых фильмов и сериалов помнить
@@ -283,6 +284,7 @@
                 folder: stream ? '' : link(one.request),
                 search: false,
                 adult: false,
+                order: parseInt(one.fid || one.request && one.request.fid, 10) || 0,
                 details: {
                     name: htmlText(trim(one.title)) || 'Без названия',
                     year: one.year ? String(one.year) : '',
@@ -1175,6 +1177,7 @@
     /*
      * Даты добавления каталоги не сообщают. Берём их собственные разделы «Новинки» и запоминаем день,
      * когда фильм встретился впервые. То, что лежало там при первом просмотре, считаем добавленным в этот день.
+     * В медиатеках VPortal «Новинок» нет, зато новое стоит в начале раздела и номер фильма растёт с добавлением.
      */
     var news = null;    // собранное: { time, key, items, notes }
 
@@ -1207,7 +1210,8 @@
     }
 
     /*
-     * groups: [{ key, items }] — разделы новинок. Оставляет добавленное за NEWS_DAYS, свежее первым.
+     * groups: [{ key, source, items, portal }] — разделы новинок; portal — обычный раздел медиатеки, новизна по номеру.
+     * Оставляет добавленное за NEWS_DAYS, свежее первым.
      * Точный день известен только у того, что появилось в уже знакомом разделе
      */
     function pickNews(groups) {
@@ -1219,13 +1223,27 @@
         var titles = {};
         var result = [];
         var list   = [];
+        var newest = {};   // самый большой номер в каждой медиатеке
+        var tops   = {};   // и в каждом её разделе
+        var counts = {};
+
+        groups.forEach(function (group) {
+            if (!group.portal) return;
+
+            tops[group.key] = group.items.reduce(function (top, item) { return Math.max(top, item.order); }, known[group.key] || 1);
+            newest[group.source] = Math.max(newest[group.source] || 0, tops[group.key]);
+        });
 
         (store.films || []).forEach(function (one) { films[one[0]] = one; });
 
         groups.forEach(function (group) {
             group.items.forEach(function (item) {
                 var hash = viewHash(item.stream);
-                var name = item.title.toLowerCase().replace(/\s+/g, ' ');
+                var full = details(item);
+                var name = item.title.toLowerCase().replace(/\s*\(\d{4}\)\s*$/, '').replace(/\s+/g, ' ') + '|' + (full.year || (item.title.match(/\((\d{4})\)\s*$/) || [])[1] || '');
+
+                // Давно добавленный фильм, который просто передвинули в начало списка
+                if (group.portal && !films[hash] && (item.order < newest[group.source] - NEWS_SPAN || known[group.key] && item.order <= known[group.key])) return;
 
                 if (!films[hash]) films[hash] = [hash, now, known[group.key] ? 1 : 0];
                 if (!found[hash]) list.push(films[hash]);
@@ -1236,7 +1254,6 @@
                 found[hash] = titles[name] = true;
 
                 var copy = {};
-                var full = details(item);
 
                 for (var key in item) copy[key] = item[key];
 
@@ -1246,11 +1263,11 @@
 
                 if (films[hash][2]) copy.details.added = 'добавлен ' + dayText(films[hash][1]);
 
-                result.push({ item: copy, day: films[hash][1], exact: films[hash][2], poster: posterNumber(item), index: result.length });
+                result.push({ item: copy, day: films[hash][1], exact: films[hash][2], number: item.order || posterNumber(item), source: group.source, index: result.length });
             });
         });
 
-        groups.forEach(function (group) { if (!group.partial) known[group.key] = 1; });
+        groups.forEach(function (group) { if (!group.partial) known[group.key] = tops[group.key] || 1; });
 
         // Сначала то, что лежит в новинках сейчас: о нём забывать нельзя, иначе оно снова станет новым
         Lampa.Storage.set(SEEN, {
@@ -1258,8 +1275,13 @@
             films: list.concat((store.films || []).filter(function (one) { return !found[one[0]]; })).slice(0, SEEN_SIZE)
         });
 
+        // Номера разных каталогов несравнимы: сравниваем места, чтобы каталоги шли вперемешку
+        result.sort(function (a, b) { return b.number - a.number || a.index - b.index; }).forEach(function (one) {
+            one.place = counts[one.source] = (counts[one.source] || 0) + 1;
+        });
+
         return result.sort(function (a, b) {
-            return b.exact - a.exact || b.day - a.day || b.poster - a.poster || a.index - b.index;
+            return b.exact - a.exact || b.day - a.day || a.place - b.place || a.index - b.index;
         }).map(function (one) { return one.item; });
     }
 
@@ -1329,8 +1351,9 @@
             }, true);
         }
 
-        function readNews(source, folder, path) {
-            var group = { key: viewHash(source.url) + path + '/' + plainTitle(folder.title), items: [] };
+        // first — уже загруженное начало раздела медиатеки, в котором нет «Новинок»
+        function readNews(source, folder, path, first) {
+            var group = { key: viewHash(source.url) + path + '/' + plainTitle(folder.title), source: viewHash(source.url), items: [], portal: !!first };
             var parts = 0;
 
             source.news = true;
@@ -1342,7 +1365,8 @@
                 if (data.more && ++parts < NEWS_PARTS) queue.push({ source: source, group: group, url: data.more, read: read });
             }
 
-            queue.push({ source: source, url: folder.folder, read: read });
+            if (first) read(first);
+            else queue.push({ source: source, url: folder.folder, group: group, read: read });
         }
 
         sources.forEach(function (source) {
@@ -1351,7 +1375,11 @@
 
                 root.items.filter(function (item) { return isFilms(item) && !isNews(item); }).forEach(function (section) {
                     queue.push({ source: source, url: section.folder, read: function (data) {
-                        data.items.filter(isNews).forEach(function (folder) { readNews(source, folder, '/' + plainTitle(section.title)); });
+                        var folders = data.items.filter(isNews);
+
+                        folders.forEach(function (folder) { readNews(source, folder, '/' + plainTitle(section.title)); });
+
+                        if (!folders.length && readPortal(source.url) && data.items.some(function (item) { return item.stream; })) readNews(source, section, '', data);
                     } });
                 });
             } });
