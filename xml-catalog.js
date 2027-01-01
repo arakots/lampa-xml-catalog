@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.8.1';
+    var VERSION   = '1.8.2';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -27,6 +27,7 @@
     var NEWS_LIFE    = 30 * 60 * 1000;
     var NEWS_PARTS   = 3;             // сколько частей длинного раздела новинок читать
     var SEEN_SIZE    = 3000;          // о скольких фильмах помнить, когда они появились
+    var DIRECT_WAIT  = 6000;          // сколько ждать конечный адрес фильма из медиатеки
     var HISTORY_SIZE = 40;            // сколько начатых фильмов и сериалов помнить
     var HISTORY_SHOW = 7;             // сколько показывать на первом экране: один ряд постеров
     var QUALITY_SIZE = 1000;          // для скольких видео помнить битрейт
@@ -581,8 +582,9 @@
         var best  = null;
         var lines = String(text).split(/\r?\n/);
 
-        // Вместо фильма сервер может отдать заглушку «превышен лимит»: токена из запроса в ней нет
-        if (/[?&]token=/.test(url) && text.indexOf('token=') < 0) return null;
+        // Вместо фильма сервер может отдать заглушку «превышен лимит»: токена из запроса в ней нет.
+        // У медиатек VPortal токена в списке нет и у обычных фильмов
+        if (/[?&]token=/.test(url) && text.indexOf('token=') < 0 && !fromPortal(url)) return null;
 
         lines.forEach(function (line) {
             if (line.indexOf('#EXT-X-STREAM-INF:') !== 0) return;
@@ -796,7 +798,7 @@
     function measure(url, limit, done) {
         var xhr    = new XMLHttpRequest();
         var began  = Date.now();
-        var result = { wait: 0, time: 0, bytes: 0, text: '' };
+        var result = { wait: 0, time: 0, bytes: 0, text: '', url: url };
         var ended  = false;
         var list   = false;
 
@@ -829,6 +831,9 @@
             if (xhr.readyState !== 2) return;
 
             result.wait = Date.now() - began;
+
+            // Сервер мог переадресовать: части видео лежат уже там
+            result.url = xhr.responseURL || url;
 
             if (xhr.status >= 400) return finish(false, 'сервер ответил ошибкой ' + xhr.status);
 
@@ -918,7 +923,7 @@
 
             var best = parseMaster(first.text, stream);
 
-            if (!/#EXT-X-STREAM-INF/.test(first.text)) return media(first.text, stream);
+            if (!/#EXT-X-STREAM-INF/.test(first.text)) return media(first.text, first.url);
 
             // Самое высокое качество: по нему видно, хватит ли скорости
             var lines = playlistLines(first.text);
@@ -941,16 +946,67 @@
             need = best ? best.bitrate : top;
             stub = !best;
 
-            url = resolveUrl(url, stream);
+            url = resolveUrl(url, first.url);
 
             step('Список частей', url, 20000, function (second) {
                 start += second.time;
 
-                media(second.text, url);
+                media(second.text, second.url);
             });
         });
 
         return function () { if (cancel) cancel(); };
+    }
+
+    /* ---------- Прямой адрес фильма ---------- */
+
+    // Ссылка медиатеки VPortal: в ней стоит ключ одной из добавленных медиатек
+    function fromPortal(stream) {
+        return getSources().some(function (source) {
+            var portal = readPortal(source.url);
+
+            return portal && portal.request.key && stream.indexOf('=' + encodeURIComponent(portal.request.key)) > 0;
+        });
+    }
+
+    /*
+     * Медиатека даёт ссылку на распределитель, а он переадресует на сервер с фильмом. Lampa открывает
+     * ссылку дважды, сама и плеером, и оба раза идёт через распределитель. Узнаём конечный адрес один раз
+     * и отдаём сразу его. Не вышло за DIRECT_WAIT — играем исходную ссылку, как раньше.
+     */
+    function directLink(stream, done) {
+        var xhr   = new XMLHttpRequest();
+        var ended = false;
+        var timer = setTimeout(function () { finish(''); }, DIRECT_WAIT);
+
+        function stop() {
+            ended = true;
+
+            clearTimeout(timer);
+
+            xhr.onreadystatechange = xhr.onerror = null;
+            xhr.abort();
+        }
+
+        function finish(url) {
+            if (ended) return;
+
+            stop();
+
+            done(/^https?:\/\/.+\.m3u8/i.test(url) ? url : playable(stream));
+        }
+
+        xhr.open('GET', playable(stream), true);
+
+        xhr.onreadystatechange = function () {
+            if (xhr.readyState === 2) finish(xhr.status === 200 ? xhr.responseURL : '');
+        };
+
+        xhr.onerror = function () { finish(''); };
+
+        xhr.send();
+
+        return stop;
     }
 
     function seconds(ms) {
@@ -1059,8 +1115,27 @@
 
         start.playlist = videos;
 
-        Lampa.Player.play(start);
-        Lampa.Player.playlist(videos);
+        function play() {
+            Lampa.Player.play(start);
+            Lampa.Player.playlist(videos);
+        }
+
+        if (!fromPortal(item.stream)) return play();
+
+        var cancel = directLink(item.stream, function (url) {
+            Lampa.Loading.stop();
+
+            // Адрес меняем и в списке: по нему Lampa находит текущую серию
+            start.url = first.url = url;
+
+            play();
+        });
+
+        Lampa.Loading.start(function () {
+            cancel();
+
+            Lampa.Loading.stop();
+        });
     }
 
     // Приходит и при запуске, и при каждом переключении серии внутри плеера
