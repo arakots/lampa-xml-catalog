@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.8.3';
+    var VERSION   = '1.8.4';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -28,6 +28,7 @@
     var NEWS_PARTS   = 3;             // сколько частей длинного раздела новинок читать
     var NEWS_SPAN    = 3000;          // насколько номер фильма в медиатеке может отставать от самого нового
     var SEEN_SIZE    = 3000;          // о скольких фильмах помнить, когда они появились
+    var RECENT_WAIT  = 3000;          // сколько поиск ждёт свежие фильмы медиатеки
     var DIRECT_WAIT  = 6000;          // сколько ждать конечный адрес фильма из медиатеки
     var HISTORY_SIZE = 40;            // сколько начатых фильмов и сериалов помнить
     var HISTORY_SHOW = 7;             // сколько показывать на первом экране: один ряд постеров
@@ -486,6 +487,146 @@
 
             fail(status ? 'Сервер ответил ошибкой ' + status : 'Нет ответа от сервера. Проверьте ссылку и интернет');
         }, body, params);
+    }
+
+    /* ---------- Поиск в медиатеке VPortal ---------- */
+
+    /*
+     * Сервер ищет строку буквально: «матрица революция» без двоеточия, «звездах» без «ё» и год в запросе
+     * дают пустой ответ. А из фильмов с одинаковым названием он показывает один, обычно не новый.
+     * Поэтому спрашиваем ещё и по самому длинному куску слова, отбираем сами и добавляем свежие фильмы.
+     */
+    function plainText(text) {
+        return String(text).toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9]+/g, ' ').replace(/^ | $/g, '');
+    }
+
+    // Что ещё спросить у сервера кроме самого запроса; '' — нечего
+    function searchPiece(query) {
+        var text  = query.toLowerCase();
+        var piece = text.split(/[^a-zа-я0-9]+|[её]/).sort(function (a, b) { return b.length - a.length; })[0] || '';
+
+        // Слово слишком короткое, например «лед»: пробуем другую букву
+        if (piece.length < 3) piece = text.indexOf('ё') >= 0 ? text.replace(/ё/g, 'е') : text.replace('е', 'ё');
+
+        return piece === text ? '' : piece;
+    }
+
+    var recent_films = null;    // { key, time, items }
+
+    // Начало каждого раздела с фильмами. Возвращает массив, который пополняется, пока не вызван done
+    function recentFilms(network, portal, done) {
+        var key   = portal.base + portal.request.key;
+        var items = [];
+        var left  = 1;
+
+        if (recent_films && recent_films.key === key && Date.now() - recent_films.time < NEWS_LIFE) {
+            setTimeout(done, 0);
+
+            return recent_films.items;
+        }
+
+        function finish() {
+            if (--left) return;
+            if (items.length) recent_films = { key: key, time: Date.now(), items: items };
+
+            done();
+        }
+
+        function read(url, parts) {
+            load(network, url, function (data) {
+                data.items.forEach(function (item) { if (item.stream) items.push(item); });
+
+                if (data.more && parts > 1) read(data.more, parts - 1);
+                else finish();
+            }, finish, true);
+        }
+
+        load(network, portalUrl(portal.base, { key: portal.request.key }), function (root) {
+            root.items.filter(isFilms).forEach(function (section) {
+                left++;
+                read(section.folder, NEWS_PARTS);
+            });
+
+            finish();
+        }, finish, true);
+
+        return items;
+    }
+
+    // Как load, но для поиска в медиатеке спрашивает несколько раз и складывает ответы
+    function loadSearch(network, url, success, fail) {
+        var portal = readPortal(url);
+
+        if (!portal || portal.request.cmd !== 'search') return load(network, url, success, fail);
+
+        var query  = trim(portal.request.query).replace(/\s+/g, ' ');
+        var words  = plainText(query).split(' ');
+        var piece  = searchPiece(query);
+        var exact  = [];
+        var wide   = [];
+        var error  = '';
+        var left   = piece ? 2 : 1;
+        var ended  = false;
+        var fresh  = false;
+        var recent = [];
+
+        function fits(item) {
+            var text = ' ' + plainText(details(item).name + ' ' + details(item).year) + ' ';
+
+            // Число — только целиком, иначе «2» найдётся в любом годе
+            return words.every(function (word) { return text.indexOf(/^\d+$/.test(word) ? ' ' + word + ' ' : word) >= 0; });
+        }
+
+        function finish() {
+            if (ended) return;
+
+            ended = true;
+
+            var keys  = {};
+            var items = exact.concat(wide.concat(recent).filter(fits)).filter(function (item) {
+                var key = favoriteKey(item);
+
+                return keys[key] ? false : keys[key] = true;
+            });
+
+            if (!items.length && error) return fail(error);
+
+            // Сначала точное название, среди одинаковых — новые
+            function rank(item) { return plainText(details(item).name) === words.join(' ') ? parseInt(details(item).year, 10) || 1 : 0; }
+
+            success({
+                title: '',
+                items: items.map(function (item, index) { return { item: item, rank: rank(item), index: index }; }).sort(function (a, b) {
+                    return b.rank - a.rank || a.index - b.index;
+                }).map(function (one) { return one.item; })
+            });
+        }
+
+        function answered() {
+            if (--left) return;
+            if (fresh) finish();
+            else setTimeout(finish, RECENT_WAIT);
+        }
+
+        function probe(text, add) {
+            load(network, portalUrl(portal.base, { cmd: 'search', query: text, key: portal.request.key }), function (data) {
+                add(data.items);
+                answered();
+            }, function (reason) {
+                error = reason;
+                answered();
+            }, true);
+        }
+
+        probe(query, function (items) { exact = items; });
+
+        if (piece) probe(piece, function (items) { wide = items; });
+
+        recent = recentFilms(network, portal, function () {
+            fresh = true;
+
+            if (!left) finish();
+        });
     }
 
     /* ---------- Источники ---------- */
@@ -1434,7 +1575,7 @@
             if (form) {
                 var url = withSearch(form.folder, query);
 
-                return load(network, url, function (found) { finish(found.items, url, true); }, fail);
+                return loadSearch(network, url, function (found) { finish(found.items, url, true); }, fail);
             }
 
             // Своего поиска у каталога нет — ищем по названиям на его первой странице
@@ -1547,7 +1688,7 @@
             else if (object.url) {
                 this.activity.loader(true);
 
-                load(network, object.url, build, showError);
+                loadSearch(network, object.url, function (data) { if (!destroyed) build(data); }, function (text) { if (!destroyed) showError(text); });
             }
             else buildSources();
 
@@ -1829,7 +1970,7 @@
             all = data.items.filter(function (item) { return item.search; }).concat(data.items.filter(function (item) { return !item.search; }));
 
             if (!all.length && object.favorites) return showError('Удерживайте OK на фильме или сериале и выберите «В избранное»', 'В избранном пусто');
-            if (!all.length) return showError(object.searching ? 'По запросу ничего не найдено' : 'В этом разделе пока пусто');
+            if (!all.length) return object.searching ? showError('Проверьте, как написано название, или введите только одно слово из него', 'Ничего не найдено') : showError('В этом разделе пока пусто', 'Пусто');
 
             // Плитки вместо постеров — для папок и для серий, где у всех одна и та же картинка
             var images = {};
