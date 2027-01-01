@@ -11,17 +11,22 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.7.2';
+    var VERSION   = '1.8.0';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
     var FAVORITES = 'xml_catalog_favorites';
     var HISTORY   = 'xml_catalog_history';
     var QUALITY   = 'xml_catalog_quality2';
+    var SEEN      = 'xml_catalog_seen';
 
     var CHUNK      = 36;              // сколько карточек дорисовывать за раз
     var CACHE_SIZE = 6;               // сколько разобранных списков держать в памяти
     var CACHE_LIFE = 10 * 60 * 1000;
+    var NEWS_DAYS    = 30;            // за сколько дней показывать новые фильмы
+    var NEWS_LIFE    = 30 * 60 * 1000;
+    var NEWS_PARTS   = 3;             // сколько частей длинного раздела новинок читать
+    var SEEN_SIZE    = 3000;          // о скольких фильмах помнить, когда они появились
     var HISTORY_SIZE = 40;            // сколько начатых фильмов и сериалов помнить
     var HISTORY_SHOW = 7;             // сколько показывать на первом экране: один ряд постеров
     var QUALITY_SIZE = 1000;          // для скольких видео помнить битрейт
@@ -1088,6 +1093,202 @@
         Lampa.Activity.push(params);
     }
 
+    /* ---------- Новые фильмы ---------- */
+
+    /*
+     * Даты добавления каталоги не сообщают. Берём их собственные разделы «Новинки» и запоминаем день,
+     * когда фильм встретился впервые. То, что лежало там при первом просмотре, считаем добавленным в этот день.
+     */
+    var news = null;    // собранное: { time, key, items, notes }
+
+    function today() {
+        return Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 86400000);
+    }
+
+    function plainTitle(title) {
+        return title.replace(/\s*\(\d+\)\s*$/, '').toLowerCase();
+    }
+
+    function isNews(item) {
+        return item.folder && !item.search && !item.adult && /новинк|новые|недавн|последние/i.test(item.title) && !/сериал|новогод|шоу/i.test(item.title);
+    }
+
+    function isFilms(item) {
+        return item.folder && !item.search && !item.adult && /фильм|кино|ultra|uhd|4k/i.test(item.title) && !/сериал|^топ|рекоменд|новогод|эрот|18\+|шоу|музык/i.test(item.title);
+    }
+
+    // Номер постера растёт вместе с каталогом: больше номер — позже добавлен
+    function posterNumber(item) {
+        return parseInt((String(item.image).match(/\/screenshots\/\d+\/(\d+)\.\w+$/) || [])[1], 10) || 0;
+    }
+
+    function dayText(day) {
+        var months = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+        var date   = new Date(day * 86400000);
+
+        return date.getUTCDate() + ' ' + months[date.getUTCMonth()];
+    }
+
+    /*
+     * groups: [{ key, items }] — разделы новинок. Оставляет добавленное за NEWS_DAYS, свежее первым.
+     * Точный день известен только у того, что появилось в уже знакомом разделе
+     */
+    function pickNews(groups) {
+        var store  = Lampa.Storage.get(SEEN, '{}') || {};
+        var known  = store.groups || {};
+        var films  = {};
+        var now    = today();
+        var found  = {};
+        var titles = {};
+        var result = [];
+        var list   = [];
+
+        (store.films || []).forEach(function (one) { films[one[0]] = one; });
+
+        groups.forEach(function (group) {
+            group.items.forEach(function (item) {
+                var hash = viewHash(item.stream);
+                var name = item.title.toLowerCase().replace(/\s+/g, ' ');
+
+                if (!films[hash]) films[hash] = [hash, now, known[group.key] ? 1 : 0];
+                if (!found[hash]) list.push(films[hash]);
+
+                // Один и тот же фильм бывает в нескольких разделах и каталогах
+                if (found[hash] || titles[name] || films[hash][1] <= now - NEWS_DAYS) return found[hash] = true;
+
+                found[hash] = titles[name] = true;
+
+                var copy = {};
+                var full = details(item);
+
+                for (var key in item) copy[key] = item[key];
+
+                copy.details = {};
+
+                for (var field in full) copy.details[field] = full[field];
+
+                if (films[hash][2]) copy.details.added = 'добавлен ' + dayText(films[hash][1]);
+
+                result.push({ item: copy, day: films[hash][1], exact: films[hash][2], poster: posterNumber(item), index: result.length });
+            });
+        });
+
+        groups.forEach(function (group) { if (!group.partial) known[group.key] = 1; });
+
+        // Сначала то, что лежит в новинках сейчас: о нём забывать нельзя, иначе оно снова станет новым
+        Lampa.Storage.set(SEEN, {
+            groups: known,
+            films: list.concat((store.films || []).filter(function (one) { return !found[one[0]]; })).slice(0, SEEN_SIZE)
+        });
+
+        return result.sort(function (a, b) {
+            return b.exact - a.exact || b.day - a.day || b.poster - a.poster || a.index - b.index;
+        }).map(function (one) { return one.item; });
+    }
+
+    // Собирает новинки из всех каталогов. done(items, notes). Возвращает функцию отмены
+    function collectNews(done) {
+        // Копии: пометки о ходе сбора не должны попасть в сохранённые каталоги
+        var sources = getSources().map(function (one) { return { title: one.title, url: one.url }; });
+        var key     = JSON.stringify(sources);
+        var groups  = [];
+        var notes   = [];
+        var queue   = [];
+        var active  = [];
+        var stopped = false;
+
+        if (news && news.key === key && Date.now() - news.time < NEWS_LIFE) {
+            done(news.items, []);
+
+            return function () {};
+        }
+
+        // По три запроса сразу: быстрее, чем по одному, и не перегружает сервер
+        function next() {
+            while (!stopped && queue.length && active.length < 3) run(queue.shift());
+
+            if (stopped || queue.length || active.length) return;
+
+            stopped = true;
+
+            sources.forEach(function (source) {
+                if (source.failed) notes.push('«' + source.title + '» ответил не полностью');
+                else if (!source.news) notes.push('В «' + source.title + '» нет раздела новинок');
+            });
+
+            var items = pickNews(groups);
+
+            // Неполный ответ не запоминаем, чтобы в следующий раз спросить снова
+            if (items.length && !sources.some(function (source) { return source.failed; })) news = { time: Date.now(), key: key, items: items };
+
+            done(items, notes);
+        }
+
+        function run(task) {
+            var network = new Lampa.Reguest();
+
+            active.push(network);
+
+            function finish() {
+                active = active.filter(function (one) { return one !== network; });
+
+                next();
+            }
+
+            load(network, task.url, function (data) {
+                if (stopped) return;
+
+                task.read(data);
+                finish();
+            }, function () {
+                if (stopped) return;
+
+                task.source.failed = true;
+
+                // Недочитанный раздел ещё не знаком: остальное в нём не должно выглядеть новым
+                if (task.group) task.group.partial = true;
+
+                finish();
+            }, true);
+        }
+
+        function readNews(source, folder, path) {
+            var group = { key: viewHash(source.url) + path + '/' + plainTitle(folder.title), items: [] };
+            var parts = 0;
+
+            source.news = true;
+
+            function read(data) {
+                group.items = group.items.concat(data.items.filter(function (item) { return item.stream && !item.adult; }));
+
+                if (!parts) groups.push(group);
+                if (data.more && ++parts < NEWS_PARTS) queue.push({ source: source, group: group, url: data.more, read: read });
+            }
+
+            queue.push({ source: source, url: folder.folder, read: read });
+        }
+
+        sources.forEach(function (source) {
+            queue.push({ source: source, url: source.url, read: function (root) {
+                root.items.filter(isNews).forEach(function (folder) { readNews(source, folder, ''); });
+
+                root.items.filter(function (item) { return isFilms(item) && !isNews(item); }).forEach(function (section) {
+                    queue.push({ source: source, url: section.folder, read: function (data) {
+                        data.items.filter(isNews).forEach(function (folder) { readNews(source, folder, '/' + plainTitle(section.title)); });
+                    } });
+                });
+            } });
+        });
+
+        next();
+
+        return function () {
+            stopped = true;
+
+            active.forEach(function (one) { one.clear(); });
+        };
+    }
+
     /* ---------- Общий поиск Lampa ---------- */
 
     // Карточка для общего поиска. Ссылку на видео в неё не кладём: Lampa хранит результаты
@@ -1212,6 +1413,7 @@
         var destroyed = false;
         var source    = null;    // загруженный список; у портала он догружается частями
         var loading   = false;
+        var cancelNews = null;
         var wanted    = 0;       // докуда список нужно дорисовать
 
         this.create = function () {
@@ -1219,11 +1421,24 @@
             html.append(info).append(panes);
             scroll.minus(info);
             scroll.append(tools);
-            if (!object.url && !object.favorites) scroll.append(recent);
+            if (!object.url && !object.favorites && !object.news) scroll.append(recent);
             scroll.append(grid);
             scroll.onEnd = function () { drawMore(); };
 
             if (object.favorites) build({ title: 'Избранное', items: getFavorites() });
+            else if (object.news) {
+                this.activity.loader(true);
+
+                cancelNews = collectNews(function (found, notes) {
+                    if (destroyed) return;
+
+                    if (!found.length) return showError(notes.join('. ') || 'За последний месяц новых фильмов не появилось', 'Новых фильмов нет');
+
+                    build({ title: 'Новые фильмы', items: found });
+
+                    if (notes.length) Lampa.Noty.show(notes.join('. '));
+                });
+            }
             else if (object.url) {
                 this.activity.loader(true);
 
@@ -1284,6 +1499,14 @@
 
                 addCard(card);
             });
+
+            if (getSources().length) {
+                var fresh = tile('Новые фильмы', 'за месяц');
+
+                fresh.on('hover:enter', function () { push({ url: '', news: true, title: 'Новые фильмы' }); });
+
+                addCard(fresh);
+            }
 
             addCard(favorites);
 
@@ -1510,7 +1733,7 @@
 
             var count = Object.keys(images).length;
 
-            tiles = !object.favorites && (!count || (count === 1 && all.length > 1 && !object.searching));
+            tiles = !object.favorites && !object.news && (!count || (count === 1 && all.length > 1 && !object.searching));
 
             // Пришли из общего поиска — сразу встаём на выбранный фильм
             if (object.find && object.focused === undefined) {
@@ -1903,7 +2126,7 @@
         }
 
         function metaLine(d, stream) {
-            return [d.year, d.rating ? 'КП ' + d.rating.toFixed(1) : '', qualityText(stream), d.duration, d.genre, d.country].filter(Boolean).join('  •  ');
+            return [d.added, d.year, d.rating ? 'КП ' + d.rating.toFixed(1) : '', qualityText(stream), d.duration, d.genre, d.country].filter(Boolean).join('  •  ');
         }
 
         function showItem(item) {
@@ -2104,6 +2327,8 @@
 
         this.destroy = function () {
             destroyed = true;
+
+            if (cancelNews) cancelNews();
 
             clearTimeout(poster_timer);
             network.clear();
