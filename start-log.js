@@ -1,7 +1,8 @@
 /*
  * Журнал запуска — расширение для Lampa.
  * Показывает, на что ушло время при запуске: страница и основной файл Lampa, её внутренние шаги,
- * каждое расширение и главный экран. Ничего не ускоряет и никуда не отправляет.
+ * каждое расширение и главный экран. Ничего не ускоряет и сам никуда не отправляет:
+ * для отправки показывает QR-код, а запись на GitHub создаёт пользователь со своего телефона.
  *
  * Время файлов, загруженных до расширений, берётся из записей браузера (Resource Timing),
  * внутренние шаги — из собственного журнала Lampa (Lampa.Console).
@@ -13,10 +14,13 @@
 
     window.start_log_plugin = true;
 
-    var VERSION   = '1.0.0';
+    var VERSION   = '1.1.0';
     var NAME      = 'Журнал запуска';
     var COMPONENT = 'start_log';
     var STORE     = 'start_log_list';
+
+    var ISSUES    = 'https://github.com/arakots/lampa-xml-catalog/issues/new';
+    var LINK_MAX  = 1100;     // длиннее — QR-код слишком мелкий для камеры
 
     var KEEP      = 10;       // сколько запусков помнить
     var SLOW      = 3000;     // этап дольше этого считаем задержкой
@@ -49,7 +53,7 @@
 
     // Адрес без параметров: в них бывают коды доступа
     function shortUrl(url) {
-        return String(url).replace(/[?#].*$/, '').replace(/^https?:\/\/([^\/@]*@)?/i, '');
+        return String(url).replace(/\[\s*key:[^\]]*\]/ig, '[key:***]').replace(/[?#].*$/, '').replace(/^https?:\/\/([^\/@]*@)?/i, '');
     }
 
     /* ---------- Сбор ---------- */
@@ -252,7 +256,97 @@
         });
     }
 
-    function open() {
+    /* ---------- Отправка ---------- */
+
+    // Запись на GitHub видят все, поэтому убираем то, что похоже на код доступа, и адреса домашней сети
+    function publicUrl(url) {
+        var parts = shortUrl(url).split('/');
+
+        if (/key:|^portal:/i.test(url)) return 'portal::***';
+
+        parts[0] = parts[0].replace(/^(10|127|192\.168|172\.(1[6-9]|2\d|3[01]))\.[\d.]+/, 'home-network');
+
+        return parts.map(function (part, index) {
+            var name = part.replace(/\.js$/i, '');
+
+            return index && (name.length > 24 || name.length >= 8 && /\d/.test(name) && /^[a-z0-9_\-]+$/i.test(name) && !/^v?[\d.]+$/.test(name)) ? '***' : part;
+        }).join('/');
+    }
+
+    function short(ms) {
+        return ms < 0 ? 'no-answer' : (ms / 1000).toFixed(1);
+    }
+
+    // Латиницей: в ссылке каждая русская буква занимает шесть знаков
+    function report(data, limit) {
+        var agent = (navigator.userAgent.match(/Tizen [\d.]+|Web0S|Android [\d.]+/) || ['other'])[0] + ' ' + (navigator.userAgent.match(/Chrome\/\d+/) || [''])[0];
+        var page  = String(Lampa.Storage.field('start_page') || '');
+        var last  = Lampa.Storage.get('activity', 'false');
+        var lines = [
+            'start-log ' + VERSION + ', ' + new Date(data.date).toISOString().slice(0, 16) + 'Z',
+            'total ' + short(data.total),
+            data.stages.map(function (one) { return one.key + ' ' + short(one.time); }).join(', ')
+        ];
+
+        if (data.app) lines.push('app: connect ' + short(data.app.connect) + ', wait ' + short(data.app.wait) + ', load ' + short(data.app.load) + (data.app.cached ? ', cached' : ''));
+
+        lines.push('runs: ' + getList().map(function (one) { return short(one.total); }).join(' '));
+        lines.push('start page: ' + page + (page === 'last' && last && last.component ? ' ' + last.component : ''));
+        lines.push(agent);
+        lines.push('plugins: ' + data.plugins.length);
+
+        data.plugins.slice(0, limit).forEach(function (one) { lines.push(short(one.time) + ' ' + publicUrl(one.url)); });
+
+        return lines.join('\n');
+    }
+
+    function link(data) {
+        var limit = data.plugins.length;
+        var url;
+
+        // Расширения идут от самого медленного, при нехватке места отбрасываем быстрые
+        do {
+            url = ISSUES + '?title=' + encodeURIComponent('Start log ' + short(data.total)) + '&body=' +
+                encodeURIComponent(report(data, limit)).replace(/%20/g, '+').replace(/%2F/g, '/').replace(/%3A/g, ':').replace(/%2C/g, ',');
+        } while (url.length > LINK_MAX && limit-- > 0);
+
+        return url;
+    }
+
+    function send(data, back) {
+        var body = $('<div class="startlog startlog--send"><div class="startlog__qr"></div><div class="startlog__side"></div></div>');
+        var side = body.find('.startlog__side');
+        var url  = link(data);
+
+        try {
+            // Уровень L вместо принятого в Lampa H: код крупнее, с экрана телевизора он читается без помех
+            var qr = window.qrcode(0, 'L');
+
+            qr.addData(url, 'Byte');
+            qr.make();
+
+            body.find('.startlog__qr').html(qr.createSvgTag({ cellSize: 4, margin: 16 }));
+        }
+        catch (e) { return Lampa.Noty.show('Не удалось показать QR-код'); }
+
+        ['1. Наведите камеру телефона на код и откройте ссылку.',
+            '2. Войдите в GitHub, если он попросит.',
+            '3. Проверьте текст и нажмите Create или Submit.'].forEach(function (text) { side.append($('<div class="startlog__step"></div>').text(text)); });
+
+        side.append(note('Запись увидят все. В ней время этапов и адреса расширений без параметров, домашние адреса и коды скрыты.'));
+
+        Lampa.Modal.open({
+            title: 'Отправить запуск ' + dateText(data.date),
+            html: body,
+            size: 'large',
+            onBack: function () {
+                Lampa.Modal.close();
+                back();
+            }
+        });
+    }
+
+    function open(action) {
         var from = Lampa.Controller.enabled().name;
         var list = getList();
 
@@ -266,7 +360,7 @@
                 return { title: dateText(one.date) + ' — ' + seconds(one.total), subtitle: longestText(one), record: one };
             }),
             onBack: back,
-            onSelect: function (choice) { show(choice.record, back); }
+            onSelect: function (choice) { action(choice.record, back); }
         });
     }
 
@@ -283,6 +377,12 @@
         '.startlog__row--slow .startlog__time{color:#ff9d84;font-weight:600}' +
         '.startlog__note{opacity:.6;font-size:.9em;padding-bottom:.4em}' +
         '.startlog__note--main{opacity:1;font-size:1.1em;padding-bottom:.8em}' +
+        '.startlog--send{display:-webkit-box;display:-webkit-flex;display:flex;-webkit-align-items:center;align-items:center}' +
+        '.startlog__qr{width:24em;height:24em;-webkit-flex-shrink:0;flex-shrink:0;background:#fff;border-radius:.5em;overflow:hidden}' +
+        '.startlog__qr svg{display:block;width:100%;height:100%}' +
+        '.startlog__side{-webkit-flex:1;flex:1;min-width:0;padding-left:1.5em}' +
+        '.startlog__step{padding-bottom:.8em}' +
+        '@media screen and (max-width:767px){.startlog--send{display:block}.startlog__qr{width:100%;height:auto}.startlog__side{padding:1em 0 0}}' +
         '.startlog__title{margin-top:1em;padding-bottom:.2em;font-weight:600}';
 
     // Главный экран готов, когда у открытого экрана пропала крутилка загрузки
@@ -326,7 +426,14 @@
         component: COMPONENT,
         param: { name: 'start_log_open', type: 'button' },
         field: { name: 'Показать запуски', description: 'Последние ' + KEEP + ' запусков: на что ушло время. Версия ' + VERSION },
-        onChange: open
+        onChange: function () { open(show); }
+    });
+
+    Lampa.SettingsApi.addParam({
+        component: COMPONENT,
+        param: { name: 'start_log_send', type: 'button' },
+        field: { name: 'Отправить запуск на GitHub', description: 'Покажет QR-код. Отправляете вы сами, со своего телефона' },
+        onChange: function () { open(send); }
     });
 
     if (window.appready) init();
