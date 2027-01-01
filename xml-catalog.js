@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.7.1';
+    var VERSION   = '1.7.2';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -30,6 +30,8 @@
     var KEEP_PLAYING = 5 * 60 * 1000; // сколько фильм идёт под меню телевизора, потом отпускаем плеер
     var FROZEN_WAIT  = 10000;         // не сдвинулся за это время после меню — открываем заново
     var REOPEN_TIME  = 40000;         // ошибка в это время после меню считается вызванной меню
+    var SPEED_BYTES  = 12 * 1024 * 1024; // проверка скорости: сколько скачать
+    var SPEED_TIME   = 8000;          // и сколько времени на это потратить
     var TIMEOUT    = 40000;           // большие списки весят несколько мегабайт
 
     var ICON = '<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">' +
@@ -431,6 +433,7 @@
     /* ---------- Загрузка ---------- */
 
     var cache = [];
+    var list_time = 0;    // за сколько пришёл последний список, мс: показываем в проверке скорости
 
     // part — часть длинного списка: в кэш её не кладём, она станет частью целого
     function load(network, url, success, fail, part) {
@@ -441,6 +444,7 @@
         network.timeout(TIMEOUT);
 
         var portal = readPortal(url);
+        var began  = Date.now();
         var body   = false;
         var params = { dataType: 'text' };
 
@@ -454,6 +458,8 @@
         }
 
         network.native(playable(portal ? portal.base : url), function (text) {
+            list_time = Date.now() - began;
+
             var data = portal ? parsePortal(text, portal) : parsePlaylist(text, url);
 
             if (!data) return fail(portal ? 'Сервер ответил, но это не медиатека VPortal' : 'Ссылка открылась, но это не XML-плейлист');
@@ -776,6 +782,190 @@
         open(video.url);
     }
 
+    /* ---------- Проверка скорости ---------- */
+
+    /*
+     * Качает начало адреса и считает байты. Плейлист дочитывает до конца, видео — не дольше limit мс.
+     * done(null) — ошибка, done({ wait, time, bytes, text }) — время до первого ответа, всего, размер
+     */
+    function measure(url, limit, done) {
+        var xhr    = new XMLHttpRequest();
+        var began  = Date.now();
+        var result = { wait: 0, time: 0, bytes: 0, text: '' };
+        var ended  = false;
+        var list   = false;
+
+        function finish(ok) {
+            if (ended) return;
+
+            ended = true;
+
+            clearTimeout(timer);
+
+            result.time = Date.now() - began;
+
+            if (ok && list) result.text = xhr.responseText;
+
+            xhr.onreadystatechange = xhr.onprogress = xhr.onload = xhr.onerror = null;
+
+            xhr.abort();
+
+            done(ok ? result : null);
+        }
+
+        // Сервер молчит — это ошибка, видео идёт слишком долго — считаем по тому, что пришло
+        var timer = setTimeout(function () { finish(result.bytes > 0 && !list); }, limit);
+
+        xhr.open('GET', playable(url), true);
+
+        try { xhr.overrideMimeType('text/plain; charset=x-user-defined'); } catch (e) {}
+
+        xhr.onreadystatechange = function () {
+            if (xhr.readyState !== 2) return;
+
+            result.wait = Date.now() - began;
+
+            if (xhr.status >= 400) return finish(false);
+
+            list = /mpegurl/i.test(xhr.getResponseHeader('Content-Type') || '') || /\.m3u8?([?#]|$)/i.test(url);
+        };
+
+        xhr.onprogress = function (e) {
+            result.bytes = e.loaded;
+
+            if (!list && e.loaded > SPEED_BYTES) finish(true);
+        };
+
+        xhr.onload  = function () { finish(xhr.status < 400); };
+        xhr.onerror = function () { finish(false); };
+
+        xhr.send();
+
+        return function () {
+            ended = true;
+
+            clearTimeout(timer);
+
+            xhr.abort();
+        };
+    }
+
+    function playlistLines(text) {
+        return text.split(/\r?\n/).map(trim).filter(Boolean);
+    }
+
+    /*
+     * Повторяет то, что делает плеер при запуске: список качеств, список частей, первые части видео.
+     * done(null) или done({ start, speed, need }): мс до первого байта видео, бит/с, сколько нужно фильму
+     */
+    function checkSpeed(stream, done) {
+        var cancel = null;
+        var start  = 0;
+        var need   = 0;
+        var stub   = false;
+        var bytes  = 0;
+        var time   = 0;
+
+        function step(url, limit, next) {
+            cancel = measure(url, limit, function (result) {
+                if (!result) return total();
+
+                next(result);
+            });
+        }
+
+        function total() {
+            done(bytes && time ? { start: start, speed: bytes * 8000 / time, need: need, stub: stub } : null);
+        }
+
+        function parts(urls) {
+            if (!urls.length || time > SPEED_TIME || bytes > SPEED_BYTES) return total();
+
+            step(urls[0], 20000, function (result) {
+                if (!bytes) start += result.wait;
+
+                bytes += result.bytes;
+                time  += result.time;
+
+                parts(urls.slice(1));
+            });
+        }
+
+        function media(text, url) {
+            var lines = playlistLines(text);
+
+            parts(lines.filter(function (line) { return line.charAt(0) !== '#'; }).slice(0, 8).map(function (line) { return resolveUrl(line, url); }));
+        }
+
+        step(stream, 20000, function (first) {
+            // Обычный файл, без списков
+            if (!first.text) {
+                start = first.wait;
+                bytes = first.bytes;
+                time  = first.time;
+
+                return total();
+            }
+
+            start = first.time;
+
+            var best = parseMaster(first.text, stream);
+
+            if (!/#EXT-X-STREAM-INF/.test(first.text)) return media(first.text, stream);
+
+            // Самое высокое качество: по нему видно, хватит ли скорости
+            var lines = playlistLines(first.text);
+            var url   = '';
+            var top   = -1;
+
+            lines.forEach(function (line, index) {
+                var rate = parseInt((line.match(/^#EXT-X-STREAM-INF:.*?BANDWIDTH=(\d+)/) || [])[1], 10) || 0;
+                var next = lines[index + 1] || '#';
+
+                if (/^#EXT-X-STREAM-INF/.test(line) && next.charAt(0) !== '#' && rate > top) {
+                    top = rate;
+                    url = next;
+                }
+            });
+
+            if (!url) return done(null);
+
+            // parseMaster узнаёт заглушку «превышен лимит просмотров»
+            need = best ? best.bitrate : top;
+            stub = !best;
+
+            url = resolveUrl(url, stream);
+
+            step(url, 20000, function (second) {
+                start += second.time;
+
+                media(second.text, url);
+            });
+        });
+
+        return function () { if (cancel) cancel(); };
+    }
+
+    function seconds(ms) {
+        return (ms / 1000).toFixed(1).replace('.', ',') + ' с';
+    }
+
+    function speedReport(found) {
+        var lines = [
+            'Начало видео: через ' + seconds(found.start),
+            'Скорость загрузки: ' + bitrateText(found.speed),
+            found.need ? 'Нужно этому фильму: ' + bitrateText(found.need) : '',
+            list_time ? 'Последний список загружен за ' + seconds(list_time) : ''
+        ];
+
+        if (found.stub) lines.push('Возможно, вместо фильма сервер показал сообщение о лимите просмотров, тогда эти цифры не о фильме.');
+        else if (found.need && found.speed < found.need * 1.3) lines.push('Скорости мало, фильм будет останавливаться. Проверьте так же фильм из другого каталога: если там быстро, причина в этом сервере, если тоже медленно — в интернете или Wi-Fi.');
+        else if (found.start > 3000) lines.push('Скорости хватает, но сервер долго отвечает, поэтому фильм начинается не сразу.');
+        else lines.push('Сервер отвечает быстро, скорости хватает.');
+
+        return lines.filter(Boolean);
+    }
+
     /* ---------- Просмотр и история ---------- */
 
     // Что сейчас отдано плееру: метка просмотра -> функция, создающая запись истории
@@ -1022,6 +1212,7 @@
         var destroyed = false;
         var source    = null;    // загруженный список; у портала он догружается частями
         var loading   = false;
+        var wanted    = 0;       // докуда список нужно дорисовать
 
         this.create = function () {
             panes.append(scroll.render()).append(side);
@@ -1374,6 +1565,7 @@
             if (object.sort === 'rating') items.sort(function (a, b) { return details(b).rating - details(a).rating; });
 
             drawn = 0;
+            wanted = 0;
             grid.empty();
 
             if (!items.length) grid.append('<div class="xmlcat__none">Ничего не найдено</div>');
@@ -1464,7 +1656,9 @@
         }
 
         // Следующая часть списка портала
-        function loadMore(upto) {
+        function loadMore(upto, ahead) {
+            wanted = Math.max(wanted, upto);
+
             if (loading || !source || !source.more) return;
 
             loading = true;
@@ -1484,11 +1678,14 @@
                 items = items.concat(data.items);
 
                 updateTools();
-                drawMore(upto);
+
+                // Пока часть шла, пользователь мог долистать до конца нарисованного
+                drawMore(wanted);
             }, function (error) {
                 loading = false;
 
-                if (!destroyed) Lampa.Noty.show(error);
+                // Запасную часть молча запросим ещё раз, когда до неё дойдут
+                if (!destroyed && (!ahead || wanted > items.length)) Lampa.Noty.show(error);
             }, true);
         }
 
@@ -1499,7 +1696,7 @@
             var need = upto || drawn + CHUNK;
 
             if (need > items.length) loadMore(need);
-            if (drawn >= items.length || need <= drawn) return;
+            if (drawn >= items.length || need <= drawn) return reserve();
 
             favorite_keys = null;
 
@@ -1520,6 +1717,13 @@
             if (from && active && active.activity === self.activity && Lampa.Controller.enabled().name === 'content') {
                 Lampa.Controller.collectionAppend($(added));
             }
+
+            reserve();
+        }
+
+        // Следующую часть держим наготове, чтобы при прокрутке не ждать сервер
+        function reserve() {
+            if (items.length - drawn < CHUNK) loadMore(drawn, true);
         }
 
         function addCard(card) {
@@ -1754,6 +1958,7 @@
             if (d.year && Lampa.Search && Lampa.Search.open) menu.push({ title: 'Найти в Lampa', subtitle: 'Карточка фильма, трейлеры, похожее', find: true });
 
             if (item.stream) menu.push({ title: 'Узнать битрейт', subtitle: qualityText(item.stream) || 'Сервер может засчитать это как просмотр', quality: true });
+            if (item.stream) menu.push({ title: 'Проверить скорость', subtitle: 'Скачает начало фильма. Сервер может засчитать это как просмотр', speed: true });
             if (item.stream && Lampa.Timeline.view(viewHash(item.stream)).percent) menu.push({ title: 'Сбросить отметку просмотра', reset: true });
 
             Lampa.Select.show({
@@ -1766,6 +1971,7 @@
                     if (action.open) open(item);
                     if (action.about) about(item);
                     if (action.quality) askQuality(item);
+                    if (action.speed) askSpeed(item);
                     if (action.favorite) {
                         var added = toggleFavorite(item);
 
@@ -1806,11 +2012,33 @@
             network.native(playable(item.stream), function (text) { done(parseMaster(text, item.stream)); }, function () { done(null); }, false, { dataType: 'text' });
         }
 
+        function askSpeed(item) {
+            var cancel = checkSpeed(item.stream, function (found) {
+                Lampa.Loading.stop();
+
+                if (destroyed) return;
+                if (!found) return Lampa.Noty.show('Видео не загрузилось: сервер не ответил или превышен лимит одновременных просмотров');
+
+                showText(item.title, speedReport(found));
+            });
+
+            Lampa.Loading.start(function () {
+                cancel();
+
+                Lampa.Loading.stop();
+            }, 'Проверяю скорость, до 30 секунд');
+        }
+
         function about(item) {
-            var d    = details(item);
+            var d = details(item);
+
+            showText(item.title, [metaLine(d, item.stream), d.director ? 'Режиссёр: ' + d.director : '', d.cast ? 'В ролях: ' + d.cast : '', d.text]);
+        }
+
+        function showText(title, lines) {
             var body = $('<div class="xmlcat-about"></div>');
 
-            [metaLine(d, item.stream), d.director ? 'Режиссёр: ' + d.director : '', d.cast ? 'В ролях: ' + d.cast : '', d.text].forEach(function (line) {
+            lines.forEach(function (line) {
                 if (line) body.append($('<p></p>').text(line));
             });
 
@@ -1825,7 +2053,7 @@
             });
 
             // Название из источника вставляем текстом, а не разметкой
-            body.prepend($('<div class="xmlcat-about__name"></div>').text(item.title));
+            body.prepend($('<div class="xmlcat-about__name"></div>').text(title));
         }
 
         /* Жизненный цикл */
