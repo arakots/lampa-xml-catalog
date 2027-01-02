@@ -11,7 +11,7 @@
     if (window.plugin_xml_catalog) return;
     window.plugin_xml_catalog = true;
 
-    var VERSION   = '1.8.4';
+    var VERSION   = '1.8.5';
     var NAME      = 'XML Каталог';
     var COMPONENT = 'xml_catalog';
     var STORE     = 'xml_catalog_sources';
@@ -65,6 +65,22 @@
         var view = Lampa.Storage.field(VIEW_PARAM);
 
         return VIEWS[view] ? view : 'grid';
+    }
+
+    /* ---------- Конец видео ---------- */
+
+    var END_PARAM = 'xml_catalog_end';
+
+    var ENDS = {
+        series: 'Следующая серия, после фильма — стоп',
+        next: 'Следующий фильм или серия',
+        repeat: 'Повторять то же видео'
+    };
+
+    function afterEnd() {
+        var end = Lampa.Storage.field(END_PARAM);
+
+        return ENDS[end] ? end : 'series';
     }
 
     /* ---------- Фон ---------- */
@@ -746,6 +762,7 @@
     }
 
     var watching = { hash: '', ticks: 0 };
+    var lasts    = 0;    // длительность того, что играет, в секундах
 
     /*
      * Битрейт, объявленный в самом потоке. Поле Bit_rate из getCurrentStreamInfo не годится:
@@ -782,6 +799,8 @@
     }
 
     function onPlayerTime(e) {
+        lasts = e.duration || 0;
+
         if (!watching.hash) return;
 
         // Первые отсчёты пропускаем: плеер ещё может помнить прошлую серию.
@@ -1103,13 +1122,17 @@
 
     /* ---------- Прямой адрес фильма ---------- */
 
-    // Ссылка медиатеки VPortal: в ней стоит ключ одной из добавленных медиатек
-    function fromPortal(stream) {
-        return getSources().some(function (source) {
+    function portalKeys() {
+        return getSources().map(function (source) {
             var portal = readPortal(source.url);
 
-            return portal && portal.request.key && stream.indexOf('=' + encodeURIComponent(portal.request.key)) > 0;
-        });
+            return portal && portal.request.key ? '=' + encodeURIComponent(portal.request.key) : '';
+        }).filter(Boolean);
+    }
+
+    // Ссылка медиатеки VPortal: в ней стоит ключ одной из добавленных медиатек
+    function fromPortal(stream, keys) {
+        return (keys || portalKeys()).some(function (key) { return stream.indexOf(key) > 0; });
     }
 
     /*
@@ -1177,6 +1200,8 @@
     // Что сейчас отдано плееру: метка просмотра -> функция, создающая запись истории
     var session = {};
     var played  = {};    // все метки, отданные плееру, включая не попадающие в историю
+    var queue   = null;  // { start, videos } — запущенное и его плейлист с отложенными адресами
+    var waiting = null;  // отмена запроса адреса следующей серии
 
     function getHistory() {
         var list = Lampa.Storage.get(HISTORY, '[]');
@@ -1220,6 +1245,7 @@
         session = {};
         played  = {};
 
+        var keys   = portalKeys();
         var videos = list.map(function (one, index) {
             var hash = viewHash(one.stream);
             var name = details(one).name;
@@ -1256,14 +1282,62 @@
 
         if (options.series && options.heading) start.title = options.heading + ' — ' + first.title;
 
-        start.playlist = videos;
+        // Внешним плеерам нужны обычные ссылки, поэтому им отдаём копию списка
+        start.playlist = videos.map(function (video) {
+            return { title: video.title, url: video.url, timeline: video.timeline, error: video.error };
+        });
+
+        // Свой плеер вместо адреса принимает функцию и ждёт, пока она его узнает
+        function delay() {
+            videos.forEach(function (video, index) {
+                if (video !== first && fromPortal(list[index].stream, keys)) video.url = resolver(video, list[index].stream);
+            });
+        }
+
+        function resolver(video, stream) {
+            return function (ready) {
+                waiting = directLink(stream, function (url) {
+                    waiting = null;
+
+                    // Остальные адреса при следующем переключении узнаем заново: конечный адрес временный
+                    first = video;
+                    delay();
+
+                    // Адрес меняем в самом списке: по нему Lampa находит текущую серию
+                    video.url = url;
+
+                    ready();
+                });
+            };
+        }
+
+        // Запускаем то, что сейчас играет, заново и с начала
+        function repeat() {
+            var index = current === start ? list.indexOf(item) : videos.indexOf(current);
+            var video = videos[index];
+
+            if (!video) return false;
+
+            // Иначе Lampa предложит продолжить с последней минуты
+            video.timeline.percent = video.timeline.time = 0;
+
+            if (fromPortal(list[index].stream, keys)) video.url = resolver(video, list[index].stream);
+
+            Lampa.PlayerPlaylist.listener.send('select', { playlist: videos, position: index, item: video });
+
+            return true;
+        }
 
         function play() {
+            delay();
+
+            queue = { start: start, videos: videos, repeat: repeat };
+
             Lampa.Player.play(start);
             Lampa.Player.playlist(videos);
         }
 
-        if (!fromPortal(item.stream)) return play();
+        if (!fromPortal(item.stream, keys)) return play();
 
         var cancel = directLink(item.stream, function (url) {
             Lampa.Loading.stop();
@@ -1286,10 +1360,43 @@
         var hash   = data && data.timeline ? data.timeline.hash : '';
         var record = session[hash];
 
+        lasts    = 0;
         watching = { hash: played[hash] ? hash : '', ticks: 0 };
         current  = played[hash] ? data : null;
 
         if (record) remember(record());
+
+        // Lampa при запуске берёт список для внешних плееров, возвращаем свой
+        if (queue && queue.start === data) Lampa.Player.playlist(queue.videos);
+    }
+
+    /*
+     * Конец видео. Lampa сама включает следующее из плейлиста, поэтому своё действие ставим перед ней.
+     * Заглушки сервера короткие или без длительности, их не повторяем
+     */
+    function guardEnd() {
+        var events = Lampa.PlayerVideo.listener;
+        var send   = events.send;
+
+        events.send = function (type) {
+            if (type === 'ended' && current && queue) {
+                var end = afterEnd();
+
+                if (end === 'repeat' && lasts > 60 && lasts < 86400 && queue.repeat()) return;
+                if (end === 'next') return Lampa.PlayerPlaylist.next();
+            }
+
+            return send.apply(events, arguments);
+        };
+    }
+
+    function onPlayerDestroy() {
+        current = null;
+
+        // Плеер закрыли, не дождавшись адреса следующей серии
+        if (waiting) waiting();
+
+        waiting = null;
     }
 
     function toContent() {
@@ -2409,8 +2516,11 @@
         }
 
         function play(item) {
-            // Плейлист только для серий: после фильма не должен сам включиться соседний
-            startPlayback(item, tiles ? all.filter(function (one) { return one.stream; }) : [item], {
+            // Соседние фильмы идут в плейлист, только если в настройках выбран переход к следующему.
+            // Закрытое паролем само включиться не должно
+            startPlayback(item, tiles || afterEnd() === 'next' ? all.filter(function (one) {
+                return one.stream && (one === item || !one.adult);
+            }) : [item], {
                 series: tiles,
                 heading: heading,
                 url: object.url,
@@ -2692,8 +2802,9 @@
     guardRestore();
 
     Lampa.Player.listener.follow('start', onPlayerStart);
-    Lampa.Player.listener.follow('destroy', function () { current = null; });
+    Lampa.Player.listener.follow('destroy', onPlayerDestroy);
     if (Lampa.PlayerVideo) Lampa.PlayerVideo.listener.follow('timeupdate', onPlayerTime);
+    if (Lampa.PlayerVideo && Lampa.PlayerPlaylist) guardEnd();
 
     Lampa.SettingsApi.addComponent({ component: COMPONENT, name: NAME, icon: ICON });
 
@@ -2707,6 +2818,12 @@
         component: COMPONENT,
         param: { name: COLOR_PARAM, type: 'select', values: COLORS, 'default': 'blue' },
         field: { name: 'Цвет фона', description: 'Только на экранах каталога' }
+    });
+
+    Lampa.SettingsApi.addParam({
+        component: COMPONENT,
+        param: { name: END_PARAM, type: 'select', values: ENDS, 'default': 'series' },
+        field: { name: 'Когда видео закончилось', description: 'Действует со следующего запуска фильма из каталога' }
     });
 
     if (window.appready) init();
